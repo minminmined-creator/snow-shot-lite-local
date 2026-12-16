@@ -4,7 +4,6 @@
 #include "snow_shot/presentation/mouseoperationinput.h"
 #include "snow_shot/presentation/screenshotscrollingtypes.h"
 
-
 #include <QColor>
 #include <QJsonObject>
 #include <QPointer>
@@ -61,6 +60,7 @@ class ScreenshotOverlayWindow final : public QWidget {
     SnowCanvasWidget* canvas() const {
         return m_canvas;
     }
+    void confirmPendingCanvasDrag();
     // Display coordinates describe the canvas, independently of native frame padding.
     void setCaptureGeometry(const QRect& displayGeometry);
     [[nodiscard]] QRect captureGeometry() const;
@@ -77,6 +77,7 @@ class ScreenshotOverlayWindow final : public QWidget {
     void setSelectionCenterGuideLineColor(const QColor& color);
     void setSelectionGridGuide(const QRectF& bounds, const QColor& color);
     [[nodiscard]] QRectF screenshotSelection() const;
+    [[nodiscard]] std::optional<QPointF> selectionGuideCenter() const;
     void clearScreenshotGuideLines();
     void setScreenshotSelection(const QRectF& selection, bool handlesVisible, int cornerRadius,
                                 int shadowWidth = 0,
@@ -88,10 +89,6 @@ class ScreenshotOverlayWindow final : public QWidget {
                                      const QPointF& cursorGlobal = {});
     void setSelectionDraft(const QPainterPath& path, const QVector<QPointF>& vertices);
     void clearScreenshotSelection();
-    void setScreenshotSelectionRegion(const ScreenshotRegionGeometry& region,
-                                      const ScreenshotRegionGeometry& confirmed,
-                                      const QRectF& marquee, bool subtracting,
-                                      const QColor& danger);
     [[nodiscard]] bool hasScreenshotSelection() const;
     [[nodiscard]] bool screenshotSelectionHandlesVisible() const;
     void setScreenshotSelectionBorderVisible(bool visible);
@@ -105,7 +102,7 @@ class ScreenshotOverlayWindow final : public QWidget {
     void commitInitialSelectionCursor();
     void setCanvasClearBackgroundEnabled(bool enabled);
     [[nodiscard]] QJsonObject scrollingDiagnostics() const;
-    void setScrollingCaptureMode(bool enabled);
+    void setScrollingCaptureMode(bool enabled, const QRectF& viewport = {});
     [[nodiscard]] QRect initialScrollingThumbnailGeometry(const QRect& localSelection,
                                                           ScreenshotScrollingRecognitionMode mode,
                                                           const QSize& viewportSize) const;

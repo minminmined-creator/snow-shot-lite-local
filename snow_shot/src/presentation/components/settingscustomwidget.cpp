@@ -121,6 +121,20 @@ constexpr int kDropIndicatorThickness = 3;
     QT_TRANSLATE_NOOP("ScreenshotToolbarEditorSettingsWidget", "Hidden screenshot toolbar tools"),
 };
 
+[[maybe_unused]] constexpr const char* kImageEditingEditorTranslations[] = {
+    QT_TRANSLATE_NOOP(
+        "ImageEditingToolbarEditorSettingsWidget",
+        "Drop beside a tool to create a position. Drop above a tool to stack it. The bottom "
+        "tool stays on the main toolbar row"),
+    QT_TRANSLATE_NOOP("ImageEditingToolbarEditorSettingsWidget", "Image editing toolbar preview"),
+    QT_TRANSLATE_NOOP("ImageEditingToolbarEditorSettingsWidget", "Hidden tools"),
+    QT_TRANSLATE_NOOP("ImageEditingToolbarEditorSettingsWidget",
+                      "Drag tools here to hide them from the image editing toolbar"),
+    QT_TRANSLATE_NOOP("ImageEditingToolbarEditorSettingsWidget", "No hidden tools"),
+    QT_TRANSLATE_NOOP("ImageEditingToolbarEditorSettingsWidget",
+                      "Hidden image editing toolbar tools"),
+};
+
 [[maybe_unused]] constexpr const char* kPinnedEditorTranslations[] = {
     QT_TRANSLATE_NOOP(
         "PinnedToolbarEditorSettingsWidget",
@@ -749,6 +763,10 @@ struct ToolbarEditorSettingsWidget::Private {
             objectNamePrefix = QStringLiteral("settings-pinned-toolbar");
             translationContext = "PinnedToolbarEditorSettingsWidget";
         }
+        if (layoutKind == storage::ScreenshotToolbarLayoutKind::ImageEditingActionTools) {
+            objectNamePrefix = QStringLiteral("settings-image-editing-toolbar");
+            translationContext = "ImageEditingToolbarEditorSettingsWidget";
+        }
         if (layoutKind == storage::ScreenshotToolbarLayoutKind::RecordingActionTools) {
             objectNamePrefix = QStringLiteral("settings-recording-toolbar");
             translationContext = "RecordingToolbarEditorSettingsWidget";
@@ -994,6 +1012,8 @@ struct ToolbarEditorSettingsWidget::Private {
                     ? "Annotation toolbar preview"
                 : layoutKind == storage::ScreenshotToolbarLayoutKind::PinnedActionTools
                     ? "Pin to screen toolbar preview"
+                : layoutKind == storage::ScreenshotToolbarLayoutKind::ImageEditingActionTools
+                    ? "Image editing toolbar preview"
                 : layoutKind == storage::ScreenshotToolbarLayoutKind::FloatingTools
                     ? "Floating toolbar preview"
                 : layoutKind == storage::ScreenshotToolbarLayoutKind::RecordingActionTools
@@ -1001,7 +1021,9 @@ struct ToolbarEditorSettingsWidget::Private {
                     : "Screenshot toolbar preview"),
             .hiddenTitle = translated("Hidden tools"),
             .hiddenDescription = translated(
-                layoutKind == storage::ScreenshotToolbarLayoutKind::PinnedActionTools
+                layoutKind == storage::ScreenshotToolbarLayoutKind::ImageEditingActionTools
+                    ? "Drag tools here to hide them from the image editing toolbar"
+                : layoutKind == storage::ScreenshotToolbarLayoutKind::PinnedActionTools
                     ? "Drag tools here to hide them from the pinned toolbar"
                 : layoutKind == storage::ScreenshotToolbarLayoutKind::FloatingTools
                     ? "Drag tools here to hide them from the floating toolbar"
@@ -1014,6 +1036,8 @@ struct ToolbarEditorSettingsWidget::Private {
                     ? "Hidden annotation toolbar tools"
                 : layoutKind == storage::ScreenshotToolbarLayoutKind::PinnedActionTools
                     ? "Hidden pinned toolbar tools"
+                : layoutKind == storage::ScreenshotToolbarLayoutKind::ImageEditingActionTools
+                    ? "Hidden image editing toolbar tools"
                 : layoutKind == storage::ScreenshotToolbarLayoutKind::FloatingTools
                     ? "Hidden floating toolbar tools"
                 : layoutKind == storage::ScreenshotToolbarLayoutKind::RecordingActionTools
@@ -1287,6 +1311,10 @@ SettingsCustomWidget* createSettingsCustomWidget(
     case SettingsCustomRenderer::PinnedToolbarEditor:
         return new ToolbarEditorSettingsWidget(
             renderer, storage::ScreenshotToolbarLayoutKind::PinnedActionTools, runtimeSession,
+            parent);
+    case SettingsCustomRenderer::ImageEditingToolbarEditor:
+        return new ToolbarEditorSettingsWidget(
+            renderer, storage::ScreenshotToolbarLayoutKind::ImageEditingActionTools, runtimeSession,
             parent);
     case SettingsCustomRenderer::ScreenshotToolbarEditor:
         return new ToolbarEditorSettingsWidget(

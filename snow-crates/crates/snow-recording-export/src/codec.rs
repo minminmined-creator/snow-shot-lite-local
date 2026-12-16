@@ -402,24 +402,74 @@ pub(crate) enum VideoEncoderPurpose {
     RecordingSource,
 }
 
+/// Only a rejected encoder configuration can benefit from changing options.
+/// Keep setup and backend failures intact until we try the next codec.
+#[derive(Debug)]
+pub(crate) enum EncoderOpenError {
+    Rejected(String),
+    Failed(ScreenRecorderError),
+}
+
+impl From<ScreenRecorderError> for EncoderOpenError {
+    fn from(error: ScreenRecorderError) -> Self {
+        Self::Failed(error)
+    }
+}
+
+impl EncoderOpenError {
+    fn from_ffmpeg(name: &str, error: ffmpeg::Error) -> Self {
+        let message = format!("failed to open video encoder {name}: {error}");
+        // The bundled AMF and NVENC loaders report missing libraries or symbols
+        // as AVERROR_UNKNOWN and -1 respectively. QSV maps device loss to EIO.
+        // Keep ENOSYS retryable: it can mean unsupported B-frames.
+        let unavailable = match error {
+            ffmpeg::Error::EncoderNotFound
+            | ffmpeg::Error::Other {
+                errno: ffmpeg::error::ENODEV | ffmpeg::error::ENOENT,
+            } => true,
+            ffmpeg::Error::Unknown => name.ends_with("_amf"),
+            ffmpeg::Error::Other {
+                errno: ffmpeg::error::EIO,
+            } => name.ends_with("_qsv"),
+            _ => name.ends_with("_nvenc") && error == ffmpeg::Error::from(-1),
+        };
+        if unavailable {
+            Self::Failed(ScreenRecorderError::Encode(message))
+        } else {
+            Self::Rejected(message)
+        }
+    }
+
+    fn into_error(self) -> ScreenRecorderError {
+        match self {
+            Self::Failed(error) => error,
+            Self::Rejected(message) => ScreenRecorderError::Encode(message),
+        }
+    }
+}
+
+pub(crate) type EncoderOpenResult<T> = std::result::Result<T, EncoderOpenError>;
+
 /// Optional offline features (notably HEVC B-frames on older NVENC GPUs)
 /// must not turn a usable hardware encoder into a software fallback. Retry once
 /// with the bounded live profile before moving to the next device or software.
 pub(crate) fn open_with_hardware_compatibility<T>(
     purpose: VideoEncoderPurpose,
     hardware: bool,
-    mut open: impl FnMut(VideoEncoderPurpose) -> Result<T>,
+    mut open: impl FnMut(VideoEncoderPurpose) -> EncoderOpenResult<T>,
 ) -> Result<T> {
     match open(purpose) {
-        Err(primary) if hardware && purpose == VideoEncoderPurpose::OfflineOutput => {
+        Err(EncoderOpenError::Rejected(primary))
+            if hardware && purpose == VideoEncoderPurpose::OfflineOutput =>
+        {
             open(VideoEncoderPurpose::LiveOutput).map_err(|compatible| match compatible {
-                ScreenRecorderError::Encode(reason) => {
+                EncoderOpenError::Rejected(reason) => {
                     ScreenRecorderError::Encode(format!("{primary}; compatibility retry: {reason}"))
                 }
-                other => other,
+                EncoderOpenError::Failed(error) => error,
             })
         }
-        result => result,
+        result => result.map_err(EncoderOpenError::into_error),
     }
 }
 
@@ -437,14 +487,22 @@ pub(crate) fn open_video_encoder(
     purpose: VideoEncoderPurpose,
     rate: VideoRateControl,
     hardware_surface_capacity: Option<usize>,
-    export_preset: Option<VideoEncodingSpeed>,
-) -> Result<ffmpeg::encoder::video::Encoder> {
+    preset: Option<VideoEncodingSpeed>,
+) -> EncoderOpenResult<ffmpeg::encoder::video::Encoder> {
     // Recording exports while capture runs, but is not a network livestream.
     // Let the selected preset use B-frames, lookahead and frame workers; stop
     // drains that finite codec tail instead of re-encoding the whole recording.
     let source = purpose == VideoEncoderPurpose::RecordingSource;
     let offline = purpose == VideoEncoderPurpose::OfflineOutput;
     let mut options = ffmpeg::Dictionary::new();
+    if matches!(
+        codec.id(),
+        ffmpeg::codec::Id::H264 | ffmpeg::codec::Id::HEVC
+    ) {
+        // FFmpeg clears AVFrame.duration before handing it to the encoder unless
+        // explicitly enabled. Media Foundation uses it to time each input sample.
+        options.set("flags", "+frame_duration");
+    }
     if source || is_hardware_video_encoder(codec) {
         // Allow longer prediction chains after capture. Software presets already
         // choose their own GOP and scene cuts.
@@ -463,7 +521,7 @@ pub(crate) fn open_video_encoder(
     if should_use_x264_options(codec) || should_use_x265_options(codec) {
         options.set(
             "preset",
-            x264_preset_for(export_preset.unwrap_or(video_config.speed)),
+            x264_preset_for(preset.unwrap_or(video_config.speed)),
         );
         options.set(
             "crf",
@@ -489,13 +547,12 @@ pub(crate) fn open_video_encoder(
     } else if apply_hardware_encoder_options(
         &mut options,
         codec.name(),
+        video_encoder.format(),
         video_config.quality,
         purpose,
         offline && rate.target_rate.is_some(),
+        preset,
     ) {
-        if let Some(preset) = export_preset {
-            crate::presets::set_hardware_effort(&mut options, codec.name(), preset);
-        }
         if offline && codec.name().contains("nvenc") && rate.target_rate.is_none() {
             // CQ VBR must not inherit the resolution-based average bitrate target.
             video_encoder.set_bit_rate(0);
@@ -530,25 +587,25 @@ pub(crate) fn open_video_encoder(
             }
         }
     }
-    video_encoder.open_as_with(*codec, options).map_err(|err| {
-        ScreenRecorderError::Encode(format!(
-            "failed to open video encoder {}: {err}",
-            codec.name()
-        ))
-    })
+    video_encoder
+        .open_as_with(*codec, options)
+        .map_err(|err| EncoderOpenError::from_ffmpeg(codec.name(), err))
 }
 
 pub(crate) fn apply_hardware_encoder_options(
     options: &mut ffmpeg::Dictionary<'_>,
     name: &str,
+    pixel: ffmpeg::format::Pixel,
     quality: u8,
     purpose: VideoEncoderPurpose,
     budgeted: bool,
+    preset: Option<VideoEncodingSpeed>,
 ) -> bool {
+    crate::presets::set_hardware_effort(options, name, pixel, purpose, preset);
     let offline = purpose == VideoEncoderPurpose::OfflineOutput;
     let qp = quality_to_h264_crf(quality).to_string();
-    // Offline CPU uploads can buffer and reorder. Live surfaces and recovery
-    // retain their bounded, non-reordering policy.
+    // NVENC and the bundled VideoToolbox wrapper shift the input timeline by
+    // a frame count, so they can reorder sparse pictures across long holds.
     if name.ends_with("_videotoolbox") {
         options.set("allow_sw", "0");
         options.set("require_sw", "0");
@@ -557,7 +614,6 @@ pub(crate) fn apply_hardware_encoder_options(
         return true;
     }
     if name.contains("nvenc") {
-        options.set("preset", crate::presets::nvenc_default(purpose).0);
         if offline {
             options.set("tune", "hq");
             options.set("rc", "vbr");
@@ -577,14 +633,6 @@ pub(crate) fn apply_hardware_encoder_options(
         return true;
     }
     if name.contains("qsv") {
-        options.set(
-            "preset",
-            match purpose {
-                VideoEncoderPurpose::RecordingSource => "veryfast",
-                VideoEncoderPurpose::LiveOutput => "medium",
-                VideoEncoderPurpose::OfflineOutput => "slow",
-            },
-        );
         if !budgeted {
             options.set("global_quality", &qp);
         }
@@ -596,7 +644,9 @@ pub(crate) fn apply_hardware_encoder_options(
             }
         }
         options.set("async_depth", if offline { "4" } else { "1" });
-        options.set("bf", if offline { "3" } else { "0" });
+        // QSV subtracts a fixed frame interval per reorder step from each PTS.
+        // Across a coalesced hold this can repeat or reverse DTS, which MP4 rejects.
+        options.set("bf", "0");
         return true;
     }
     if name.contains("amf") {
@@ -606,14 +656,6 @@ pub(crate) fn apply_hardware_encoder_options(
                 "transcoding"
             } else {
                 "ultralowlatency"
-            },
-        );
-        options.set(
-            "quality",
-            match purpose {
-                VideoEncoderPurpose::RecordingSource => "speed",
-                VideoEncoderPurpose::LiveOutput => "balanced",
-                VideoEncoderPurpose::OfflineOutput => "quality",
             },
         );
         if budgeted {
@@ -627,9 +669,7 @@ pub(crate) fn apply_hardware_encoder_options(
         // recording keeps its bounded single pass.
         options.set("preanalysis", if budgeted { "1" } else { "0" });
         options.set("preencode", "0");
-        // FFmpeg's AMF reorder-delay initialization requires a successor PTS.
-        // Coalesced exports can contain just one picture.
-        options.set("bf", "0");
+        crate::ffmpeg_util::set_amf_frame_options(options, name);
         return true;
     }
     if name.contains("mf") {
@@ -716,6 +756,62 @@ mod tests {
     use super::*;
 
     #[test]
+    fn unavailable_hardware_skips_preset_and_compatibility_retries() {
+        use crate::presets::{PresetRequest, open_encoder};
+        for (name, error) in [
+            ("h264_nvenc", ffmpeg::Error::from(-1)),
+            ("h264_amf", ffmpeg::Error::Unknown),
+            ("hevc_amf", ffmpeg::Error::Unknown),
+            (
+                "hevc_amf",
+                ffmpeg::Error::Other {
+                    errno: ffmpeg::error::ENODEV,
+                },
+            ),
+            ("h264_qsv", ffmpeg::Error::EncoderNotFound),
+            ("h264_qsv", ffmpeg::Error::from(-ffmpeg::error::EIO)),
+            ("hevc_qsv", ffmpeg::Error::from(-ffmpeg::error::EIO)),
+        ] {
+            let mut attempts = 0;
+            let request = PresetRequest {
+                base: VideoEncodingSpeed::VeryFast,
+                export: Some(VideoEncodingSpeed::Placebo),
+            };
+            let result = open_with_hardware_compatibility(
+                VideoEncoderPurpose::OfflineOutput,
+                true,
+                |profile| {
+                    open_encoder::<()>(name, profile, request, |_| {
+                        attempts += 1;
+                        Err(EncoderOpenError::from_ffmpeg(name, error))
+                    })
+                },
+            );
+            assert!(matches!(result, Err(ScreenRecorderError::Encode(_))));
+            assert_eq!(attempts, 1, "{name} {error:?}");
+        }
+    }
+
+    #[test]
+    fn backend_specific_failures_do_not_disable_other_configuration_retries() {
+        for (name, error) in [
+            ("h264_qsv", ffmpeg::Error::Unknown),
+            ("hevc_amf", ffmpeg::Error::from(-ffmpeg::error::EIO)),
+            ("hevc_nvenc", ffmpeg::Error::from(-ffmpeg::error::ENOSYS)),
+            ("h264_amf", ffmpeg::Error::from(-ffmpeg::error::EINVAL)),
+            ("hevc_qsv", ffmpeg::Error::from(-ffmpeg::error::EINVAL)),
+        ] {
+            assert!(
+                matches!(
+                    EncoderOpenError::from_ffmpeg(name, error),
+                    EncoderOpenError::Rejected(_)
+                ),
+                "{name} {error:?}"
+            );
+        }
+    }
+
+    #[test]
     fn offline_hardware_retries_bounded_options_before_software_fallback() {
         for (hardware, purpose, retries) in [
             (true, VideoEncoderPurpose::OfflineOutput, true),
@@ -727,7 +823,7 @@ mod tests {
             let result = open_with_hardware_compatibility(purpose, hardware, |profile| {
                 attempts.push(profile);
                 if attempts.len() == 1 {
-                    Err(ScreenRecorderError::Export("unsupported B-frames".into()))
+                    Err(EncoderOpenError::Rejected("unsupported B-frames".into()))
                 } else {
                     Ok(())
                 }
@@ -795,13 +891,69 @@ mod tests {
             assert!(apply_hardware_encoder_options(
                 &mut options,
                 "hevc_qsv",
+                ffmpeg::format::Pixel::NV12,
                 80,
                 purpose,
-                false
+                false,
+                None,
             ));
             assert_eq!(options.get("global_quality"), Some("18"));
             assert_eq!(options.get("look_ahead"), None);
             assert_eq!(options.get("look_ahead_depth"), None);
+        }
+    }
+
+    #[test]
+    fn offline_qsv_buffers_without_reordering_sparse_frames() {
+        for name in ["h264_qsv", "hevc_qsv"] {
+            for budgeted in [false, true] {
+                let mut options = ffmpeg::Dictionary::new();
+                assert!(apply_hardware_encoder_options(
+                    &mut options,
+                    name,
+                    ffmpeg::format::Pixel::NV12,
+                    80,
+                    VideoEncoderPurpose::OfflineOutput,
+                    budgeted,
+                    Some(VideoEncodingSpeed::Placebo),
+                ));
+                assert_eq!(options.get("bf"), Some("0"), "{name}, budgeted={budgeted}");
+                assert_eq!(options.get("preset"), Some("veryslow"));
+                assert_eq!(options.get("async_depth"), Some("4"));
+                assert_eq!(options.get("global_quality"), (!budgeted).then_some("18"));
+                if name == "h264_qsv" {
+                    assert_eq!(options.get("look_ahead"), Some("1"));
+                    assert_eq!(options.get("look_ahead_depth"), Some("16"));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn amf_preserves_each_sparse_picture_with_preanalysis_and_preset_overrides() {
+        for name in ["h264_amf", "hevc_amf"] {
+            for budgeted in [false, true] {
+                let mut options = ffmpeg::Dictionary::new();
+                assert!(apply_hardware_encoder_options(
+                    &mut options,
+                    name,
+                    ffmpeg::format::Pixel::NV12,
+                    80,
+                    VideoEncoderPurpose::OfflineOutput,
+                    budgeted,
+                    Some(VideoEncodingSpeed::Placebo),
+                ));
+                assert_eq!(options.get("quality"), Some("high_quality"));
+                assert_eq!(
+                    options.get("preanalysis"),
+                    Some(if budgeted { "1" } else { "0" })
+                );
+                assert_eq!(options.get("bf"), Some("0"));
+                let avc = name == "h264_amf";
+                assert_eq!(options.get("pa_adaptive_mini_gop"), avc.then_some("0"));
+                assert_eq!(options.get("frame_skipping"), avc.then_some("0"));
+                assert_eq!(options.get("skip_frame"), (!avc).then_some("0"));
+            }
         }
     }
 
@@ -817,9 +969,11 @@ mod tests {
             assert!(apply_hardware_encoder_options(
                 &mut options,
                 name,
+                ffmpeg::format::Pixel::NV12,
                 80,
                 VideoEncoderPurpose::OfflineOutput,
-                true
+                true,
+                None,
             ));
             if let Some((key, value)) = mode {
                 assert_eq!(options.get(key), Some(value));
@@ -859,16 +1013,20 @@ mod tests {
             assert!(apply_hardware_encoder_options(
                 &mut lower,
                 name,
+                ffmpeg::format::Pixel::NV12,
                 40,
                 VideoEncoderPurpose::LiveOutput,
-                false
+                false,
+                None,
             ));
             assert!(apply_hardware_encoder_options(
                 &mut higher,
                 name,
+                ffmpeg::format::Pixel::NV12,
                 80,
                 VideoEncoderPurpose::LiveOutput,
-                false
+                false,
+                None,
             ));
             for key in keys {
                 let low: u8 = lower.get(key).unwrap().parse().unwrap();
@@ -888,9 +1046,11 @@ mod tests {
         apply_hardware_encoder_options(
             &mut mf,
             "h264_mf",
+            ffmpeg::format::Pixel::NV12,
             80,
             VideoEncoderPurpose::LiveOutput,
             false,
+            None,
         );
         assert_eq!(mf.get("hw_encoding"), Some("1"));
         assert_eq!(mf.get("rate_control"), Some("quality"));
@@ -912,7 +1072,15 @@ mod tests {
                 (VideoEncoderPurpose::RecordingSource, source),
             ] {
                 let mut options = ffmpeg::Dictionary::new();
-                apply_hardware_encoder_options(&mut options, name, 80, purpose, false);
+                apply_hardware_encoder_options(
+                    &mut options,
+                    name,
+                    ffmpeg::format::Pixel::NV12,
+                    80,
+                    purpose,
+                    false,
+                    None,
+                );
                 assert_eq!(options.get(key), Some(expected));
             }
         }
@@ -926,8 +1094,8 @@ mod tests {
             ("hevc_nvenc", "cq", "3"),
             ("h264_amf", "qp_p", "0"),
             ("hevc_amf", "qp_p", "0"),
-            ("h264_qsv", "global_quality", "3"),
-            ("hevc_qsv", "global_quality", "3"),
+            ("h264_qsv", "global_quality", "0"),
+            ("hevc_qsv", "global_quality", "0"),
             ("h264_mf", "quality", "0"),
             ("hevc_mf", "quality", "0"),
             ("h264_videotoolbox", "", "2"),
@@ -937,9 +1105,11 @@ mod tests {
             assert!(apply_hardware_encoder_options(
                 &mut options,
                 name,
+                ffmpeg::format::Pixel::NV12,
                 80,
                 VideoEncoderPurpose::OfflineOutput,
-                false
+                false,
+                None,
             ));
             assert_eq!(options.get("bf"), Some(b_frames));
             if name.ends_with("_amf") {

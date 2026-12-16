@@ -213,6 +213,8 @@ const QStringList& pinToScreenShortcutActionIds() {
         QStringLiteral("split_image"),
         QStringLiteral("image_editing"),
         QStringLiteral("image_compression"),
+        QStringLiteral("apply_crop"),
+        QStringLiteral("cancel_crop"),
         QStringLiteral("show_all_windows"),
         QStringLiteral("hide_other_windows"),
         QStringLiteral("close_other_windows"),
@@ -1194,12 +1196,29 @@ bool ScreenshotSettings::setConfirmBeforeExitingViaShortcut(bool enabled) const 
                             enabled);
 }
 
-bool ScreenshotSettings::showCursor() const {
-    return cache().value(QStringLiteral("screenshot/capture_cursor")).toBool();
+QStringList ScreenshotSettings::cursorScenarios() const {
+    return cache().value(QStringLiteral("screenshot/capture_cursor")).toVariant().toStringList();
 }
 
-bool ScreenshotSettings::setShowCursor(bool enabled) const {
-    return cache().setValue(QStringLiteral("screenshot/capture_cursor"), enabled);
+bool ScreenshotSettings::setCursorScenarios(const QStringList& scenarios) const {
+    return cache().setValue(QStringLiteral("screenshot/capture_cursor"),
+                            QJsonArray::fromStringList(scenarios));
+}
+
+bool ScreenshotSettings::showCursor(ScreenshotType type) const {
+    const auto scenarios = cache().value(QStringLiteral("screenshot/capture_cursor")).toArray();
+    switch (type) {
+    case ScreenshotType::Normal:
+        return scenarios.contains(QStringLiteral("normal_screenshot"));
+    case ScreenshotType::CurrentMonitor:
+        return scenarios.contains(QStringLiteral("current_monitor"));
+    case ScreenshotType::FocusedWindow:
+        return scenarios.contains(QStringLiteral("focused_window"));
+    case ScreenshotType::All:
+    case ScreenshotType::Scrolling:
+        return false;
+    }
+    return false;
 }
 
 int ScreenshotSettings::scrollingAutoScrollIntervalMs() const {
@@ -2509,6 +2528,15 @@ bool RecordingSettings::followMouseReduceJitter() const {
 bool RecordingSettings::setFollowMouseReduceJitter(bool enabled) const {
     return cache().setValue(QStringLiteral("screen_recording/follow_mouse_reduce_jitter"), enabled);
 }
+bool RecordingSettings::followMouseOptimizeFullScreen() const {
+    return cache()
+        .value(QStringLiteral("screen_recording/follow_mouse_optimize_full_screen"))
+        .toBool();
+}
+bool RecordingSettings::setFollowMouseOptimizeFullScreen(bool enabled) const {
+    return cache().setValue(QStringLiteral("screen_recording/follow_mouse_optimize_full_screen"),
+                            enabled);
+}
 
 bool RecordingSettings::webcamEnabled() const {
     return cache().value(QStringLiteral("screen_recording/enable_webcam")).toBool();
@@ -2854,6 +2882,8 @@ QString screenshotToolbarLayoutKey(ScreenshotToolbarLayoutKind kind) {
         return QStringLiteral("screenshot_toolbar/action_tools_layout");
     case ScreenshotToolbarLayoutKind::PinnedActionTools:
         return QStringLiteral("pin_to_screen/action_tools_layout");
+    case ScreenshotToolbarLayoutKind::ImageEditingActionTools:
+        return QStringLiteral("image_editing/action_tools_layout");
     case ScreenshotToolbarLayoutKind::RecordingActionTools:
         return QStringLiteral("screen_recording/action_tools_layout");
     }

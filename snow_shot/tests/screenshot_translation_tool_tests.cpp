@@ -2,6 +2,7 @@
 #include "snow_shot/presentation/screenshotdisplaysession.h"
 #include "snow_shot/presentation/screenshotgeometry.h"
 #include "snow_shot/presentation/screenshotintelligentselectionmodel.h"
+#include "snow_shot/presentation/screenshotcanvastools.h"
 #include "snow_shot/presentation/screenshotocrcontroller.h"
 #include "snow_shot/presentation/screenshotocrpresentation.h"
 #include "snow_shot/presentation/screenshotrecognitionsessioncontroller.h"
@@ -17,8 +18,8 @@
 #include "snow_shot/storage/applicationstorage.h"
 #include "snow_shot/storage/configurationstore.h"
 #include "snow_shot/storage/settingsadapters.h"
-#include "snow_draw_engine_qt/snow_canvas_runtime.h"
-#include "snow_draw_engine_qt/snow_canvas_widget.h"
+#include "snow_draw_qt/snow_canvas_runtime.h"
+#include "snow_draw_qt/snow_canvas_widget.h"
 
 #include <QApplication>
 #include <QClipboard>
@@ -106,8 +107,9 @@ class Recognition final : public ScreenshotOcrRecognitionPort {
         renders.push_back(std::move(request));
         return deferRenders ? static_cast<RequestToken>(100 + renders.size()) : 0;
     }
-    bool setRenderFilteredImage(RequestToken token, bool enabled, const QColor&, bool) override {
-        requests[static_cast<qsizetype>(token - 1)].renderFilteredImage = enabled;
+    bool setRendering(RequestToken token, ScreenshotOcrRendering rendering, const QColor&,
+                      bool) override {
+        requests[static_cast<qsizetype>(token - 1)].rendering = rendering;
         return true;
     }
     void cancel(RequestToken token) override {
@@ -173,6 +175,8 @@ void copyAfterRecognitionOwnsCompletion() {
             ScreenshotCaptureState capture;
             capture.presentationSuppressed = true;
             ScreenshotInteractionState interaction;
+            interaction.beginCapture();
+            interaction.confirmSelection();
             ScreenshotSelectionModel selection;
             selection.setSelectionRect(QRectF(10, 10, 80, 60));
             ScreenshotDisplaySession displays;
@@ -196,8 +200,11 @@ void copyAfterRecognitionOwnsCompletion() {
             int ended = 0;
             int automaticActions = 0;
             ScreenshotOcrController* activeController = nullptr;
-            ScreenshotOcrControllerContext context{capture,  interaction, selection,  displays,
-                                                   geometry, coordinator, recognition};
+            ScreenshotOcrControllerContext context{
+                capture,     interaction,
+                selection,   displays,
+                geometry,    coordinator,
+                recognition, [&](ScreenshotActiveTool tool) { interaction.setCanvasTool(tool); }};
             context.commitCaptureCopy = [](std::unique_ptr<QMimeData>, auto, bool) {
                 require(false, "the explicit shortcut owns its clipboard write");
                 return false;
@@ -219,7 +226,7 @@ void copyAfterRecognitionOwnsCompletion() {
                              });
             if (scenario == Scenario::Cached || scenario == Scenario::InFlight) {
                 controller.activate();
-                require(recognition.requests[0].renderFilteredImage,
+                require(recognition.requests[0].rendersBackground(),
                         "ordinary recognition enables worker background rendering for Blur");
                 if (scenario == Scenario::Cached)
                     recognition.complete(0);
@@ -238,10 +245,10 @@ void copyAfterRecognitionOwnsCompletion() {
                 controller.activateAndCopy();
             require(recognition.requests.size() == 1,
                     "copy recognition must start OCR or reuse the existing result");
-            require(
-                recognition.renders.size() == previousRenders &&
-                    (scenario == Scenario::Cached || !recognition.requests[0].renderFilteredImage),
-                "explicit copy-and-end suppresses new and in-flight background work");
+            require(recognition.renders.size() == previousRenders &&
+                        (scenario == Scenario::Cached ||
+                         recognition.requests[0].rendering == ScreenshotOcrRendering::None),
+                    "explicit copy-and-end suppresses new and in-flight background work");
             if (scenario == Scenario::Cached)
                 require(recognition.cancelled.contains(101),
                         "copying cached text cancels its outstanding background render");
@@ -273,7 +280,7 @@ void copyAfterRecognitionOwnsCompletion() {
             controller.invalidateSession();
             QApplication::clipboard()->setText(QStringLiteral("Next capture"));
             controller.activate();
-            require(recognition.requests.constLast().renderFilteredImage,
+            require(recognition.requests.constLast().rendersBackground(),
                     "a later ordinary activation restores worker background rendering");
             recognition.complete(recognition.requests.size() - 1);
             require(ended == (endedByCopy ? 1 : 0) &&
@@ -326,6 +333,8 @@ void translationIdentitySurvivesSelectionResize(bool completeBeforeResize, bool 
     ScreenshotCaptureState capture;
     capture.presentationSuppressed = !moveWithSpace;
     ScreenshotInteractionState interaction;
+    interaction.beginCapture();
+    interaction.confirmSelection();
     ScreenshotSelectionModel selection;
     selection.setSelectionRect(QRectF(10, 10, 80, 60));
     ScreenshotIntelligentSelectionModel intelligent;
@@ -354,8 +363,13 @@ void translationIdentitySurvivesSelectionResize(bool completeBeforeResize, bool 
     Recognition recognition;
     ScreenshotOverlayInputHandler* input = nullptr;
     ScreenshotOcrController controller(
-        {capture, interaction, selection, displays, geometry, coordinator, recognition, nullptr,
-         nullptr, [] {}, [] {},
+        {capture, interaction, selection, displays, geometry, coordinator, recognition,
+         [&](ScreenshotActiveTool tool) {
+             interaction.setCanvasTool(tool);
+             coordinator.toolbar()->setActiveTool(
+                 snow_shot::presentation::paletteToolForActiveTool(tool));
+         },
+         nullptr, nullptr, [] {}, [] {},
          [&](const QPointF& point) {
              return input->selectionResizeDragModeAtCanvasPosition(point);
          },
@@ -363,7 +377,7 @@ void translationIdentitySurvivesSelectionResize(bool completeBeforeResize, bool 
          [&](const QPointF& point) { input->updateSelectionResizeAtCanvasPosition(point); },
          [&](const QPointF& point) { input->finishSelectionResizeAtCanvasPosition(point); }});
 
-    controller.activateTextTranslation();
+    controller.activate(ScreenshotActiveTool::TextTranslation);
     const auto requireTranslation = [&] {
         require(controller.active() && controller.mode() == ScreenshotOcrController::Mode::Text &&
                     interaction.activeTool() == ScreenshotActiveTool::TextTranslation,
@@ -395,10 +409,7 @@ void translationIdentitySurvivesSelectionResize(bool completeBeforeResize, bool 
                 if (!interaction.moveToolActive() || interaction.dragging() ||
                     !selection.hasPixelSelection())
                     return;
-                if (tool == ScreenshotActiveTool::TextTranslation)
-                    controller.activateTextTranslation();
-                else
-                    controller.activate();
+                controller.activate(tool);
             });
         }
         return true;

@@ -1,7 +1,7 @@
 # Snow Shot Lite Local
 
 Green, slim, offline-first fork of [Snow Shot](https://github.com/mg-chao/snow-shot) (GPL-3.0-or-later).
-Built from `mg-chao/snow-shot` v1.8.2 source.
+Built from `mg-chao/snow-shot` v1.8.8 source.
 
 本仓库是 Snow Shot 的**绿色瘦身 fork**：去掉自动更新、账号/充值体系、官方收费云服务和崩溃上报，
 把识别链路收敛到「本地离线 + 免费在线 + 用户自带 API」，其余截图/标注/贴图/录屏能力保持完整。
@@ -43,20 +43,22 @@ CI 见 [`.github/workflows/lite-windows-x64.yml`](.github/workflows/lite-windows
 
 CI 每轮做这些事（缺一步都会失败）：
 
-1. 取 `.tools/vcpkg` 为**真 git 仓库**并 `fetch` 到钉住的 baseline —— builtin registry 靠 git 解析 baseline，只拷 `ports/` 不行。
-2. 装 Qt 6.12.0：`aqtinstall` 不认 6.12 起的按架构仓库布局，改为解析 `Updates.xml` 的 `DownloadableArchives`，
+1. checkout 带 `submodules: recursive`：v1.8.8 起绘图引擎拆成兄弟 submodule
+   （`snow-draw-engine` Rust 工作区 + `snow_draw_qt` Qt 画布），configure 会检查二者已就位。
+2. 取 `.tools/vcpkg` 为**真 git 仓库**并 `fetch` 到钉住的 baseline —— builtin registry 靠 git 解析 baseline，只拷 `ports/` 不行。
+3. 装 Qt 6.12.0：`aqtinstall` 不认 6.12 起的按架构仓库布局，改为解析 `Updates.xml` 的 `DownloadableArchives`，
    归档名带版本戳前缀；解包后**按 `windeployqt.exe` 的位置反推前缀**，不要按层数推算。
-3. `cmake --preset snow-shot-msvc-lite-dynamic`，失败自动重试 3 次（vcpkg 下载源码偶发 503，重试会命中本地二进制缓存）。
-4. `cmake --build --target snow_shot` —— 失败时用 `/p:BuildProjectReferences=false` 再编一遍，
+4. `cmake --preset snow-shot-msvc-lite-dynamic`，失败自动重试 3 次（vcpkg 下载源码偶发 503，重试会命中本地二进制缓存）。
+5. `cmake --build --target snow_shot` —— 失败时用 `/p:BuildProjectReferences=false` 再编一遍，
    一次捞齐应用层全部编译错误（MSBuild 会在依赖库失败处直接中止）。
-5. `cmake --build --target snow_shot_mcp_build` —— MCP 是 Cargo 目标，`snow_shot_mcp` 只是 IMPORTED 影子，
+6. `cmake --build --target snow_shot_mcp_build` —— MCP 是 Cargo 目标，`snow_shot_mcp` 只是 IMPORTED 影子，
    不能和 C++ 目标塞进同一次 `--target`。
-6. 打包：`windeployqt --compiler-runtime` 拉 Qt 运行时与 VC 运行库 → 拷 vcpkg 动态 DLL →
+7. 打包：`windeployqt --compiler-runtime` 拉 Qt 运行时与 VC 运行库 → 拷 vcpkg 动态 DLL →
    拷项目自有 DLL（`snow_shot_image_codec_backend.dll` 在构建树里，不在 vcpkg）→
-   从官方 1.8.2 便携包解出 `bin/assets`、`bin/audios`、`share` → 写 `__data_directory`。
-7. `scripts/lite-check-imports.py` 解析每个 exe/dll 的 PE 导入表，核对包内或 `System32` 是否满足。
+   从官方 1.8.8 便携包解出 `bin/assets`、`bin/audios`、`share` → 写 `__data_directory`。
+8. `scripts/lite-check-imports.py` 解析每个 exe/dll 的 PE 导入表，核对包内或 `System32` 是否满足。
    冒烟测试只报 `0xC0000135`（找不到 DLL）不报名字，这一步负责点名。
-8. 冒烟：`snow_shot.exe --distribution-probe` 必须输出 `"channel":"standalone"` 且退出码 0。
+9. 冒烟：`snow_shot.exe --distribution-probe` 必须输出 `"channel":"standalone"` 且退出码 0。
 
 vcpkg 二进制缓存约 1.4 GB：缓存命中且开 LTO 时一轮 CI 约 50–60 分钟（`/LTCG` 在链接期重做全局代码生成，比不开 LTO 的 28 分钟长一倍，换来 exe 从 67.4 MB 降到 39.7 MB）；缓存未命中要再多 40 分钟编依赖。
 
@@ -64,7 +66,7 @@ vcpkg 二进制缓存约 1.4 GB：缓存命中且开 LTO 时一轮 CI 约 50–6
 `bin/snow_shot.exe`、`bin/snow-shot-mcp.exe`、`bin/assets/ocr`、`bin/assets/qrcode`、`bin/audios`、
 `bin/__data_directory`（强制便携，数据写在自己目录里）、`share/snow-shot/licenses`。
 
-离线 OCR 运行时与模型直接复用官方 1.8.2 便携包中已签名的 `assets/` 载荷，不重新编译 OCR worker。
+离线 OCR 运行时与模型直接复用官方 1.8.8 便携包中已签名的 `assets/` 载荷，不重新编译 OCR worker。
 
 ## 验证
 

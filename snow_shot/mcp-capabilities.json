@@ -180,6 +180,7 @@
         "ScreenshotToolbarEditor",
         "RecordingToolbarEditor",
         "PinnedToolbarEditor",
+        "ImageEditingToolbarEditor",
         "TrayMenuOptions",
         "TextTranslationConfigurations",
         "FloatingToolbarEditor",

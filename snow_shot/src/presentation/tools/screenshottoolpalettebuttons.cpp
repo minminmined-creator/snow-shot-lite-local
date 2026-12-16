@@ -3,6 +3,7 @@
 #include "snow_shot/presentation/components/icons/iconrenderutils.h"
 #include "snow_shot/presentation/components/icons/snowshoticons.h"
 #include "snow_shot/presentation/components/pointerhoverevents.h"
+#include "snow_shot/presentation/screenshottoolbarmainpanel.h"
 #include "snow_shot/presentation/styles/themecolorscheme.h"
 #include "snow_shot/presentation/styles/thememanager.h"
 
@@ -667,25 +668,25 @@ class StyleRadioIconBinding final : public QObject {
     adqt::icons::IconRef m_iconRef;
 };
 
-// Style-toolbar action buttons use the same theme-aware icon color as the
-// rest of the toolbar.  Keeping the original ref here lets us reapply the
-// color when the application theme changes.
-class StyleButtonIconBinding final : public QObject {
+// Keep the original icon so the icon and group marker follow the same theme and button state.
+class PaletteToolButton final : public adqt::widgets::AdButton {
   public:
-    StyleButtonIconBinding(adqt::widgets::AdButton* button, const adqt::icons::IconRef& iconRef)
-        : QObject(button), m_button(button), m_iconRef(iconRef) {
+    PaletteToolButton(QWidget* parent, const adqt::icons::IconRef& iconRef)
+        : AdButton(parent), m_iconRef(iconRef) {
         const auto& themeManager = snow_shot::presentation::styles::ThemeManager::instance();
         connect(&themeManager, &snow_shot::presentation::styles::ThemeManager::themeChanged, this,
-                [this](const snow_shot::presentation::styles::ThemeColorScheme&) { refresh(); });
-        connect(m_button, &adqt::widgets::AdButton::buttonStyleChanged, this,
-                [this](adqt::widgets::AdButton::ButtonStyle) { refresh(); });
-        connect(m_button, &adqt::widgets::AdButton::accentRoleChanged, this,
-                [this](adqt::widgets::AdButton::AccentRole) { refresh(); });
-        m_button->installEventFilter(this);
+                [this] { refresh(); });
+        connect(this, &AdButton::buttonStyleChanged, this, [this] { refresh(); });
+        connect(this, &AdButton::accentRoleChanged, this, [this] { refresh(); });
         refresh();
     }
 
-    void setIconRef(const adqt::icons::IconRef& iconRef) {
+    void showGroupIndicator() {
+        m_groupIndicatorVisible = true;
+        update();
+    }
+
+    void setToolIcon(const adqt::icons::IconRef& iconRef) {
         m_iconRef = iconRef;
         refresh();
     }
@@ -698,21 +699,36 @@ class StyleButtonIconBinding final : public QObject {
         refresh();
     }
 
-  private:
-    bool eventFilter(QObject* watched, QEvent* event) override {
-        if (watched == m_button && event != nullptr && event->type() == QEvent::EnabledChange) {
+  protected:
+    void changeEvent(QEvent* event) override {
+        AdButton::changeEvent(event);
+        if (event->type() == QEvent::EnabledChange) {
             refresh();
         }
-        return QObject::eventFilter(watched, event);
     }
 
-    void refresh() {
-        if (m_button == nullptr) {
+    void paintEvent(QPaintEvent* event) override {
+        AdButton::paintEvent(event);
+        if (!m_groupIndicatorVisible) {
             return;
         }
+        const qreal scale = qreal(height()) / screenshot_action_toolbar::ControlSize;
+        const qreal side = 4.0 * scale;
+        const qreal inset = 3.0 * scale;
+        const QPointF corner(width() - inset, height() - inset);
+        const QPointF triangle[] = {corner, corner - QPointF(side, 0), corner - QPointF(0, side)};
+        QPainter painter(this);
+        painter.setRenderHint(QPainter::Antialiasing);
+        painter.setPen(Qt::NoPen);
+        painter.setBrush(m_groupIndicatorColor);
+        painter.drawConvexPolygon(triangle, 3);
+    }
+
+  private:
+    void refresh() {
         const auto scheme = snow_shot::presentation::styles::generateThemeColorScheme();
-        const bool solid = m_button->buttonStyle() == adqt::widgets::AdButton::ButtonStyle::Solid;
-        const bool primary = m_button->accentRole() == adqt::widgets::AdButton::AccentRole::Primary;
+        const bool solid = buttonStyle() == ButtonStyle::Solid;
+        const bool primary = accentRole() == AccentRole::Primary;
         const QColor disabled = scheme.map.colorTextQuaternary;
         const QColor normal =
             m_forcedDisabled
@@ -738,12 +754,14 @@ class StyleButtonIconBinding final : public QObject {
         const adqt::icons::IconRef displayedIcon =
             m_forcedDisabled ? snow_shot::presentation::icons::withPrimaryColor(m_iconRef, disabled)
                              : m_iconRef;
-        m_button->setIconRef(displayedIcon);
-        m_button->setIcon(adqt::icons::makeIcon(displayedIcon, palette));
+        m_groupIndicatorColor = isEnabled() ? normal : disabled;
+        setIconRef(displayedIcon);
+        setIcon(adqt::icons::makeIcon(displayedIcon, palette));
     }
 
-    QPointer<adqt::widgets::AdButton> m_button;
     adqt::icons::IconRef m_iconRef;
+    QColor m_groupIndicatorColor;
+    bool m_groupIndicatorVisible = false;
     bool m_forcedDisabled = false;
 };
 
@@ -943,6 +961,42 @@ void drawColorPreviewIcon(QPainter& painter, const QWidget* widget, const adqt::
     const auto icon = snow_shot::presentation::icons::renderTintedIconPixmap(
         ref, target.size(), painter.device()->devicePixelRatioF(), color);
     painter.drawPixmap(target, icon);
+}
+
+void drawOutlinePreview(QPainter& painter, const QWidget* widget, QColor fill,
+                        const QColor& outline, qreal scale) {
+    constexpr int glyphSize = 16;
+    const QRect target = previewIconRect(widget, glyphSize, scale);
+    if (target.isEmpty()) {
+        return;
+    }
+    if (!fill.isValid()) {
+        fill = snow_shot::presentation::styles::generateThemeColorScheme().map.colorTextSecondary;
+    }
+
+    // The 1.5-unit outline leaves a 3-unit fill in both strokes.
+    QPainterPath glyph;
+    glyph.moveTo(0.75, 0.75);
+    glyph.lineTo(15.25, 0.75);
+    glyph.lineTo(15.25, 5.25);
+    glyph.lineTo(10.25, 5.25);
+    glyph.lineTo(10.25, 15.25);
+    glyph.lineTo(5.75, 15.25);
+    glyph.lineTo(5.75, 5.25);
+    glyph.lineTo(0.75, 5.25);
+    glyph.closeSubpath();
+
+    painter.save();
+    painter.translate(target.topLeft());
+    const qreal glyphScale = static_cast<qreal>(target.width()) / glyphSize;
+    painter.scale(glyphScale, glyphScale);
+    if (!widget->isEnabled()) {
+        painter.setOpacity(0.45);
+    }
+    painter.setBrush(fill);
+    painter.setPen(QPen(outline, 1.5, Qt::SolidLine, Qt::FlatCap, Qt::RoundJoin));
+    painter.drawPath(glyph);
+    painter.restore();
 }
 
 QString strokeWidthText(double width) {
@@ -1318,7 +1372,7 @@ ColorPickerTrigger::ColorPickerTrigger(Preview preview, QWidget* parent)
     : ColorSwatchButton(parent), m_preview(preview) {
     setButtonStyle(adqt::widgets::AdButton::ButtonStyle::Outline);
     setAccentRole(adqt::widgets::AdButton::AccentRole::Neutral);
-    if (preview == Preview::Width) {
+    if (preview == Preview::Outline) {
         setCursor(Qt::SplitVCursor);
     }
     updateAccessibleValue();
@@ -1336,6 +1390,12 @@ void ColorPickerTrigger::setStrokeWidth(double width) {
     if (!qFuzzyCompare(m_strokeWidth + 1.0, width + 1.0)) {
         m_strokeWidth = width;
         updateAccessibleValue();
+    }
+}
+
+void ColorPickerTrigger::setPreviewFillColor(const QColor& color) {
+    if (m_previewFillColor != color) {
+        m_previewFillColor = color;
         update();
     }
 }
@@ -1349,7 +1409,7 @@ void ColorPickerTrigger::setMixed(bool mixed) {
 }
 
 void ColorPickerTrigger::updateAccessibleValue() {
-    if (m_preview == Preview::Width) {
+    if (m_preview == Preview::Outline) {
         setAccessibleDescription(m_mixed
                                      ? QCoreApplication::translate("ScreenshotToolPalette", "Mixed")
                                      : strokeWidthText(m_strokeWidth));
@@ -1365,8 +1425,12 @@ void ColorPickerTrigger::paintEvent(QPaintEvent* event) {
     QPainter painter(this);
     const qreal scale = swatchPhysicalScale();
     painter.setRenderHint(QPainter::Antialiasing, true);
-    if (m_preview == Preview::Width) {
-        drawStrokeWidthPreview(&painter, this, m_strokeWidth, scale, true, m_mixed, true);
+    if (m_preview == Preview::Outline) {
+        if (m_mixed) {
+            drawMixedValueMark(&painter, QRectF(rect()), strokeWidthPreviewColor(true), scale);
+        } else {
+            drawOutlinePreview(painter, this, m_previewFillColor, swatchColor(), scale);
+        }
         return;
     }
     if (m_mixed) {
@@ -1945,6 +2009,9 @@ createScreenshotToolPaletteOptionPopoverShell(adqt::widgets::AdButton* trigger, 
     }
     // Toolbar group triggers also execute the selected command. Keep its description
     // and shortcut below the toolbar while the hover menu shows choices above it.
+    if (auto* button = dynamic_cast<PaletteToolButton*>(trigger)) {
+        button->showGroupIndicator();
+    }
     trigger->setProperty(adqt::widgets::detail::kPopupTriggerTooltipEnabledProperty, true);
     auto* popover = new adqt::widgets::AdPopover(trigger);
     popover->setSourceWidget(trigger);
@@ -2207,30 +2274,17 @@ void setScreenshotToolPaletteStyleRadioIcon(adqt::widgets::AdRadio* radio,
 
 void setScreenshotToolPaletteToolButtonIcon(adqt::widgets::AdButton* button,
                                             const adqt::icons::IconRef& iconRef) {
-    if (button == nullptr) {
-        return;
+    if (auto* toolButton = dynamic_cast<PaletteToolButton*>(button)) {
+        toolButton->setToolIcon(iconRef);
+    } else if (button != nullptr) {
+        button->setIconRef(iconRef);
     }
-
-    for (QObject* child : button->children()) {
-        if (auto* binding = dynamic_cast<StyleButtonIconBinding*>(child)) {
-            binding->setIconRef(iconRef);
-            return;
-        }
-    }
-    button->setIconRef(iconRef);
 }
 
 void setScreenshotToolPaletteToolButtonIconDisabled(adqt::widgets::AdButton* button,
                                                     bool disabled) {
-    if (button == nullptr) {
-        return;
-    }
-
-    for (QObject* child : button->children()) {
-        if (auto* binding = dynamic_cast<StyleButtonIconBinding*>(child)) {
-            binding->setForcedDisabled(disabled);
-            return;
-        }
+    if (auto* toolButton = dynamic_cast<PaletteToolButton*>(button)) {
+        toolButton->setForcedDisabled(disabled);
     }
 }
 
@@ -2238,9 +2292,8 @@ adqt::widgets::AdButton*
 createScreenshotToolPaletteToolButton(QWidget* parent, const char* tooltip,
                                       const adqt::icons::IconRef& iconRef,
                                       const ScreenshotToolPaletteButtonMetrics& metrics) {
-    auto* button = new adqt::widgets::AdButton(parent);
+    auto* button = new PaletteToolButton(parent, iconRef);
     configureScreenshotToolPaletteBaseButton(button, tooltip, metrics);
-    new StyleButtonIconBinding(button, iconRef);
     button->setButtonStyle(adqt::widgets::AdButton::ButtonStyle::Text);
     button->setAccentRole(adqt::widgets::AdButton::AccentRole::Neutral);
     return button;

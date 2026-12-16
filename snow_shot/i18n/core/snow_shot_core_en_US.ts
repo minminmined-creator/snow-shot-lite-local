@@ -4,6 +4,10 @@
     <context>
         <name>AboutPageWidget</name>
         <message>
+            <source>%1 / %2 MB</source>
+            <translation>%1 / %2 MB</translation>
+        </message>
+        <message>
             <source>%1 logo</source>
             <translation>%1 logo</translation>
         </message>
@@ -12,12 +16,8 @@
             <translation>%1 · %2</translation>
         </message>
         <message>
-            <source>%1 · Make expression clearer</source>
-            <translation>%1 · Make expression clearer</translation>
-        </message>
-        <message>
-            <source>, excellent work</source>
-            <translation>, excellent work</translation>
+            <source>%1%</source>
+            <translation>%1%</translation>
         </message>
         <message>
             <source>About %1</source>
@@ -32,30 +32,20 @@
             <translation>Automatic updates are unavailable for this copy</translation>
         </message>
         <message>
-            <source>Built for daily work, and growing with the community</source>
-            <translation>Built for daily work, and growing with the community</translation>
+            <source>Cancel</source>
+            <translation>Cancel</translation>
         </message>
         <message>
             <source>Cancel download</source>
             <translation>Cancel download</translation>
         </message>
         <message>
-            <source>Capture, annotate, recognize text, and record your screen,
-so every moment on screen can be expressed clearly and shared easily</source>
-            <translation>Capture, annotate, recognize text, and record your screen,
-so every moment on screen can be expressed clearly and shared easily</translation>
-        </message>
-        <message>
             <source>Changelog</source>
             <translation>Changelog</translation>
         </message>
         <message>
-            <source>Check for a newer version of %1</source>
-            <translation>Check for a newer version of %1</translation>
-        </message>
-        <message>
-            <source>Check for a newer version of Snow Shot</source>
-            <translation>Check for a newer version of Snow Shot</translation>
+            <source>Check</source>
+            <translation>Check</translation>
         </message>
         <message>
             <source>Check for updates</source>
@@ -86,20 +76,20 @@ so every moment on screen can be expressed clearly and shared easily</translatio
             <translation>Could not open the link. Open %1 in your browser</translation>
         </message>
         <message>
-            <source>Current version</source>
-            <translation>Current version</translation>
-        </message>
-        <message>
             <source>Current version: %1</source>
             <translation>Current version: %1</translation>
         </message>
         <message>
-            <source>Discover more features and ways to use it</source>
-            <translation>Discover more features and ways to use it</translation>
+            <source>Details</source>
+            <translation>Details</translation>
         </message>
         <message>
             <source>Discussion and support · group no. %1</source>
             <translation>Discussion and support · group no. %1</translation>
+        </message>
+        <message>
+            <source>Download</source>
+            <translation>Download</translation>
         </message>
         <message>
             <source>Download update</source>
@@ -114,24 +104,16 @@ so every moment on screen can be expressed clearly and shared easily</translatio
             <translation>Downloading update…</translation>
         </message>
         <message>
-            <source>Easy annotation</source>
-            <translation>Easy annotation</translation>
+            <source>Downloading…</source>
+            <translation>Downloading…</translation>
         </message>
         <message>
-            <source>Elegant screenshots</source>
-            <translation>Elegant screenshots</translation>
-        </message>
-        <message>
-            <source>Feedback and suggestions</source>
-            <translation>Feedback and suggestions</translation>
+            <source>Feedback</source>
+            <translation>Feedback</translation>
         </message>
         <message>
             <source>Free and open-source software. Distributed without any warranty</source>
             <translation>Free and open-source software. Distributed without any warranty</translation>
-        </message>
-        <message>
-            <source>Free · open source</source>
-            <translation>Free · open source</translation>
         </message>
         <message>
             <source>GNU General Public License v3.0 or later</source>
@@ -142,12 +124,8 @@ so every moment on screen can be expressed clearly and shared easily</translatio
             <translation>GitHub</translation>
         </message>
         <message>
-            <source>Make every moment clear</source>
-            <translation>Make every moment clear</translation>
-        </message>
-        <message>
-            <source>Make the next experience better</source>
-            <translation>Make the next experience better</translation>
+            <source>Microsoft Store</source>
+            <translation>Microsoft Store</translation>
         </message>
         <message>
             <source>Official website</source>
@@ -156,10 +134,6 @@ so every moment on screen can be expressed clearly and shared easily</translatio
         <message>
             <source>Open Microsoft Store</source>
             <translation>Open Microsoft Store</translation>
-        </message>
-        <message>
-            <source>Pin to screen</source>
-            <translation>Pin to screen</translation>
         </message>
         <message>
             <source>Preparing to restart and update…</source>
@@ -182,44 +156,20 @@ so every moment on screen can be expressed clearly and shared easily</translatio
             <translation>Ready to install %1</translation>
         </message>
         <message>
+            <source>Restart</source>
+            <translation>Restart</translation>
+        </message>
+        <message>
             <source>Restart and update</source>
             <translation>Restart and update</translation>
-        </message>
-        <message>
-            <source>Screen recording</source>
-            <translation>Screen recording</translation>
-        </message>
-        <message>
-            <source>Screenshot capture</source>
-            <translation>Screenshot capture</translation>
-        </message>
-        <message>
-            <source>Screenshot history</source>
-            <translation>Screenshot history</translation>
-        </message>
-        <message>
-            <source>Screenshot selection, annotation tools, and recognized text</source>
-            <translation>Screenshot selection, annotation tools, and recognized text</translation>
-        </message>
-        <message>
-            <source>Snow Shot</source>
-            <translation>Snow Shot</translation>
         </message>
         <message>
             <source>Snow Shot logo</source>
             <translation>Snow Shot logo</translation>
         </message>
         <message>
-            <source>Snow Shot · make expression clearer</source>
-            <translation>Snow Shot · make expression clearer</translation>
-        </message>
-        <message>
-            <source>Text recognition</source>
-            <translation>Text recognition</translation>
-        </message>
-        <message>
-            <source>Turn pixels into usable text</source>
-            <translation>Turn pixels into usable text</translation>
+            <source>Software updates</source>
+            <translation>Software updates</translation>
         </message>
         <message>
             <source>Unavailable</source>
@@ -242,8 +192,8 @@ so every moment on screen can be expressed clearly and shared easily</translatio
             <translation>Update download progress</translation>
         </message>
         <message>
-            <source>Update failed: %1</source>
-            <translation>Update failed: %1</translation>
+            <source>Update failed</source>
+            <translation>Update failed</translation>
         </message>
         <message>
             <source>Updates are managed by Microsoft Store</source>
@@ -258,8 +208,8 @@ so every moment on screen can be expressed clearly and shared easily</translatio
             <translation>Verifying update…</translation>
         </message>
         <message>
-            <source>View the source and improve it together</source>
-            <translation>View the source and improve it together</translation>
+            <source>Version</source>
+            <translation>Version</translation>
         </message>
         <message>
             <source>View update details</source>
@@ -556,28 +506,20 @@ so every moment on screen can be expressed clearly and shared easily</translatio
             <translation>%1 cannot be used as an annotation shortcut, try another key</translation>
         </message>
         <message>
-            <source>%1 is already assigned to another annotation tool, try another key</source>
-            <translation>%1 is already assigned to another annotation tool, try another key</translation>
-        </message>
-        <message>
-            <source>%1 is already assigned to another pinned window action, try another key</source>
-            <translation>%1 is already assigned to another pinned window action, try another key</translation>
-        </message>
-        <message>
-            <source>%1 is already assigned to another recording action, try another key</source>
-            <translation>%1 is already assigned to another recording action, try another key</translation>
-        </message>
-        <message>
-            <source>%1 is already assigned to another shortcut, try another key</source>
-            <translation>%1 is already assigned to another shortcut, try another key</translation>
+            <source>%1 is already assigned</source>
+            <translation>%1 is already assigned</translation>
         </message>
         <message>
             <source>%1 is assigned to %2</source>
             <translation>%1 is assigned to %2</translation>
         </message>
         <message>
-            <source>Add key configuration</source>
-            <translation>Add key configuration</translation>
+            <source>Add shortcut</source>
+            <translation>Add shortcut</translation>
+        </message>
+        <message>
+            <source>Could not remove this binding</source>
+            <translation>Could not remove this binding</translation>
         </message>
         <message>
             <source>Global shortcuts are not supported on this platform</source>
@@ -608,12 +550,16 @@ so every moment on screen can be expressed clearly and shared easily</translatio
             <translation>Invalid screenshot shortcut</translation>
         </message>
         <message>
-            <source>Please press a key</source>
-            <translation>Please press a key</translation>
+            <source>Press a letter or digit</source>
+            <translation>Press a letter or digit</translation>
         </message>
         <message>
-            <source>The conflicting binding could not be cleared</source>
-            <translation>The conflicting binding could not be cleared</translation>
+            <source>Press a shortcut</source>
+            <translation>Press a shortcut</translation>
+        </message>
+        <message>
+            <source>This context menu access key is already assigned</source>
+            <translation>This context menu access key is already assigned</translation>
         </message>
         <message>
             <source>This key cannot be registered as a global shortcut, try another key</source>
@@ -636,24 +582,12 @@ so every moment on screen can be expressed clearly and shared easily</translatio
             <translation>This key cannot be used as an annotation shortcut, try another key</translation>
         </message>
         <message>
-            <source>This key is already assigned to another annotation tool, try another key</source>
-            <translation>This key is already assigned to another annotation tool, try another key</translation>
+            <source>This shortcut is already assigned</source>
+            <translation>This shortcut is already assigned</translation>
         </message>
         <message>
-            <source>This key is already assigned to another pinned window action, try another key</source>
-            <translation>This key is already assigned to another pinned window action, try another key</translation>
-        </message>
-        <message>
-            <source>This key is already assigned to another recording action, try another key</source>
-            <translation>This key is already assigned to another recording action, try another key</translation>
-        </message>
-        <message>
-            <source>This key is already assigned to another shortcut, try another key</source>
-            <translation>This key is already assigned to another shortcut, try another key</translation>
-        </message>
-        <message>
-            <source>Unregister</source>
-            <translation>Unregister</translation>
+            <source>Unbind</source>
+            <translation>Unbind</translation>
         </message>
         <message>
             <source>Unsupported key</source>

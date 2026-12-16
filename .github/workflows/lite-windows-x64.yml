@@ -20,7 +20,7 @@ env:
   QT_VERSION: '6.12.0'
   RUST_VERSION: '1.97.1'
   VCPKG_BASELINE: '4497409a47f19db373a410a0efb84eca4747adbf'
-  UPSTREAM_PORTABLE_URL: 'https://github.com/mg-chao/snow-shot/releases/download/v1.8.2_snow-shot/snow-shot-1.8.2-windows-x64-portable.zip'
+  UPSTREAM_PORTABLE_URL: 'https://github.com/mg-chao/snow-shot/releases/download/v1.8.8_snow-shot/snow-shot-1.8.8-windows-x64-portable.zip'
 
 jobs:
   build:
@@ -46,7 +46,9 @@ jobs:
 
       - uses: actions/checkout@v4
         with:
-          submodules: false
+          # v1.8.8 moved the drawing engine into sibling submodules; the build needs
+          # snow-draw-engine + snow_draw_qt checked out at their pinned commits.
+          submodules: recursive
           fetch-depth: 1
 
       - name: Install Rust ${{ env.RUST_VERSION }}

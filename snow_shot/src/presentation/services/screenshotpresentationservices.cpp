@@ -1,7 +1,7 @@
 #include "snow_shot/presentation/screenshotpresentationservices.h"
 
 #include "../capture/screenshotcaptureperfinstrumentation.h"
-#include "snow_shot/presentation/screenshotcapturepixels.h"
+#include "snow_shot/presentation/screenshotcursorimagesource.h"
 #include "snow_shot/presentation/screenshotcapturestate.h"
 #include "snow_shot/presentation/screenshotcanvasrenderer.h"
 #include "snow_shot/presentation/screenshotcolorpickercontroller.h"
@@ -57,9 +57,19 @@ PresentationLifecycle presentationLifecycle(const ScreenshotPresentationServices
             context.displaySession.cursorVisible};
 }
 
+ScreenshotSelectionViewport
+selectionViewport(const ScreenshotPresentationServicesContext& context) {
+    const auto scrolling =
+        context.activeScrollingViewport ? context.activeScrollingViewport() : std::nullopt;
+    return context.interaction.selectionViewport(context.selection, scrolling);
+}
+
 ScreenshotSelectionVisualState
 selectionVisualState(const ScreenshotPresentationServicesContext& context, bool toolbarHovered,
                      const QRectF& selection) {
+    if (context.interaction.usesRectangularViewport())
+        return ScreenshotSelectionVisualState::rectangularViewport(selection);
+
     const bool regionOperation = context.selection.regionOperationActive();
     const bool shaped = regionOperation || context.selection.selectionRegion().rectCount() > 1;
     ScreenshotSelectionVisualState visualState;
@@ -83,6 +93,7 @@ selectionVisualState(const ScreenshotPresentationServicesContext& context, bool 
     visualState.borderType = context.selection.borderType();
     visualState.effectWidth = context.selection.effectWidth();
     visualState.effectColor = context.selection.effectColor();
+    visualState.effectOffset = context.selection.effectOffset();
     visualState.toolbarHovered = toolbarHovered;
     visualState.effectEditorsVisible =
         context.interaction.movingSelection() && context.interaction.moveToolActive() &&
@@ -141,12 +152,10 @@ QColor guideCaptureColor(const CapturedDisplayModel& display, const QPoint& imag
     if (!display.image.rect().contains(imagePoint)) {
         return {};
     }
-    const bool usePatch =
-        cursorVisible && screenshotCaptureCursorPatchFits(display.image, display.cursorPatch,
-                                                          display.cursorPixelRect);
-    const auto pixel = usePatch ? screenshotCapturePixelAt(display.image, display.cursorPatch,
-                                                           display.cursorPixelRect, imagePoint)
-                                : screenshotCapturePixelAt(display.image, imagePoint);
+    const auto cursor = screenshotDisplayCursor(display);
+    const auto pixel = cursorVisible && cursor.fits(display.image)
+                           ? cursor.sample(display.image, imagePoint)
+                           : screenshotCapturePixelAt(display.image, imagePoint);
     return QColor(pixel.red, pixel.green, pixel.blue);
 }
 } // namespace
@@ -445,15 +454,16 @@ ScreenshotPresentationServices::Preparation ScreenshotPresentationServices::prep
         m_state->pointerKnown = false;
         m_state->presentationDirty = true;
     }
-    const auto toolbar = toolbarPresentationState();
-    const auto visual = selectionVisualState(m_context, m_selectionToolbarHovered,
-                                             m_context.selection.normalizedSelection());
+    const auto viewport = selectionViewport(m_context);
+    const auto toolbar = toolbarPresentationState(viewport);
+    const auto visual = selectionVisualState(m_context, m_selectionToolbarHovered, viewport.canvas);
     ScreenshotShortcutHintContext hints{m_context.interaction.activeTool(),
                                         m_context.interaction.mode(),
                                         m_context.quickSelectionDisabledTools};
     hints.configuredShortcuts = m_configuredShortcuts;
     hints.smartSelectionEnabled = m_context.intelligentSelection.smartSelectionEnabled();
-    hints.multiRegionEditing = m_context.selection.multiRegionEditing();
+    hints.multiRegionEditing = m_context.interaction.canEditSelectionProperties() &&
+                               m_context.selection.multiRegionEditing();
     hints.regionOperationActive = m_context.selection.regionOperationActive();
     hints.regionConstructionActive = m_context.selection.constructionActive();
     const bool firstSelection =
@@ -879,12 +889,11 @@ void ScreenshotPresentationServices::presentGuideLines(ScreenshotOverlayWindow* 
                 }
             }
             if (sample.display) {
-                // The picker also clamps captures whose image and physical extents differ.
-                const QRect& rect = sample.display->physicalRect;
                 const QImage& image = sample.display->image;
-                if (!rect.isEmpty() && !image.isNull()) {
-                    const QPoint clamped =
-                        screenshotClampedCaptureImagePoint(image, sample.physical - rect.topLeft());
+                if (!sample.display->physicalRect.isEmpty() && !image.isNull()) {
+                    const QPoint clamped = screenshotClampedCaptureImagePoint(
+                        image,
+                        screenshotCaptureImagePoint(geometry, *sample.display, sample.physical));
                     cursorColor = adaptiveScreenshotGuideColor(
                         cursorColor,
                         guideCaptureColor(*sample.display, clamped, session.cursorVisible));
@@ -906,9 +915,12 @@ void ScreenshotPresentationServices::presentGuideLines(ScreenshotOverlayWindow* 
         }
         if (monitorColor.alpha() > 0 && owner && display && !display->physicalRect.isEmpty()) {
             const QRect& physicalRect = display->physicalRect;
-            const QPoint center(physicalRect.width() / 2, physicalRect.height() / 2);
+            const QPoint center = physicalRect.topLeft() +
+                                  QPoint(physicalRect.width() / 2, physicalRect.height() / 2);
             monitorColor = adaptiveScreenshotGuideColor(
-                monitorColor, guideCaptureColor(*display, center, session.cursorVisible));
+                monitorColor,
+                guideCaptureColor(*display, screenshotCaptureImagePoint(geometry, *display, center),
+                                  session.cursorVisible));
         }
     }
     m_context.overlayCoordinator.updateGuideLines(m_context.displaySession, owner, localPosition,
@@ -935,7 +947,13 @@ ScreenshotColorPickerContext ScreenshotPresentationServices::colorPickerContext(
 
 ScreenshotToolbarPresentationState
 ScreenshotPresentationServices::toolbarPresentationState() const {
-    auto state = makeScreenshotToolbarPresentationState(m_context.interaction, m_context.selection);
+    return toolbarPresentationState(selectionViewport(m_context));
+}
+
+ScreenshotToolbarPresentationState ScreenshotPresentationServices::toolbarPresentationState(
+    const ScreenshotSelectionViewport& viewport) const {
+    auto state = makeScreenshotToolbarPresentationState(m_context.interaction, m_context.selection,
+                                                        viewport);
     state.selectionDisplayUnit = m_uiPreferences.selectionDisplayUnit;
     return state;
 }

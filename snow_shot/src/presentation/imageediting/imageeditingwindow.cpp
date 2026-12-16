@@ -4,7 +4,7 @@
 #include "snow_shot/shortcuts/annotationoptionshortcut.h"
 #include "snow_shot/presentation/canvasdrawingpreferences.h"
 #include "imageeditingexportcontroller.h"
-#include "snow_draw_engine_qt/snow_canvas_image.h"
+#include "snow_draw_qt/snow_canvas_image.h"
 #include "snow_shot/presentation/imageeditingcanvas.h"
 #include "snow_shot/presentation/components/canvasactiontoolbar.h"
 #include "snow_shot/presentation/components/imagedropsurface.h"
@@ -26,6 +26,9 @@
 #include "snow_shot/presentation/screenshotcanvastools.h"
 #include "snow_shot/presentation/screenshotstylebinding.h"
 #include "snow_shot/presentation/screenshotfloatingtoolpalettewindow.h"
+#ifdef Q_OS_MACOS
+#include "../../platform/macos/windowcursorcoordinator.h"
+#endif
 #include "snow_shot/presentation/pinnedgeometry.h"
 #include "snow_shot/presentation/screenshottoolpalettehost.h"
 #include "snow_shot/presentation/screenshotrecognitionsessioncontroller.h"
@@ -153,9 +156,9 @@ class PreviewSurface final : public QWidget {
     QColor m_foreground;
 };
 ScreenshotToolPalette::Options editorOptions() {
-    auto options = screenshotDrawingToolbarOptions();
+    auto options = screenshotDrawingToolbarOptions(
+        storage::ScreenshotToolbarLayoutKind::ImageEditingActionTools);
     options.moveToolPresentation = ScreenshotToolPalette::MoveToolPresentation::Pan;
-    options.showImageEditingStripTools = true;
     options.showAirDropButton = true;
     options.actions = ScreenshotToolPalette::CopyAction | ScreenshotToolPalette::PinAction;
     options.copyButtonWithNeutralIcon = false;
@@ -447,9 +450,9 @@ struct ImageEditingWindow::Impl {
             QObject::connect(
                 &storage.configuration(), &storage::ConfigurationStore::valueChanged, &q,
                 [this](const QString& key, const QJsonValue&) {
-                    if (key == QStringLiteral("pin_to_screen/action_tools_layout")) {
+                    if (key == QStringLiteral("image_editing/action_tools_layout")) {
                         palette->setActionToolsLayout(storage::ScreenshotToolbarSettings().layout(
-                            storage::ScreenshotToolbarLayoutKind::PinnedActionTools));
+                            storage::ScreenshotToolbarLayoutKind::ImageEditingActionTools));
                         placeToolbar();
                     } else if (key == QStringLiteral("screenshot_toolbar/layout")) {
                         palette->setToolbarLayout(storage::ScreenshotToolbarSettings().layout(
@@ -850,6 +853,10 @@ struct ImageEditingWindow::Impl {
             if (editorWindow)
                 editorWindow->removeEventFilter(&q);
             editorWindow = surface->window();
+#ifdef Q_OS_MACOS
+            // The non-key toolbar inherits cursor updates from its current transient owner.
+            platform::macos::configureWindowCursorUpdates(editorWindow);
+#endif
             // Keep the toolbar native surface independent of the modal's content tree.
             // Reparenting that tree can destroy child HWNDs without hiding their QWidgets.
             floating->setTransientOwnerWindow(editorWindow);
@@ -1286,9 +1293,9 @@ Session* ImageEditingWindow::Impl::ensureSession() {
     actions.renderTranslationImage = [this] {
         if (!recognitionView)
             return QImage{};
-        auto snapshot = recognitionView->imageSnapshot(
-            document.image(), document.bounds(), canvas->recognitionBackground(),
-            canvas->recognitionBackgroundRect(), ScreenshotResultStyle{}, true);
+        auto snapshot = recognitionView->imageSnapshot(document.image(), document.bounds(),
+                                                       canvas->recognitionBackground(),
+                                                       canvas->recognitionBackgroundRect(), true);
         return snapshot ? renderScreenshotRecognitionImage(*snapshot) : QImage{};
     };
     actions.setConversionState = [this](bool active, bool busy, auto format) {
@@ -1484,7 +1491,7 @@ bool ImageEditingWindow::Impl::exportContent(ExportOperation operation,
         if (!lifetime || closing)
             return false;
     }
-    if (!q.preparePendingEdits() ||
+    if (!document.runtime().prepareForImageExport() || !lifetime || !q.preparePendingEdits() ||
         (copying && !ScreenshotClipboardService::publicationCurrent(copyOptions.publication)))
         return false;
 

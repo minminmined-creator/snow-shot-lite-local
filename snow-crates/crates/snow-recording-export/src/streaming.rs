@@ -4,7 +4,7 @@ use std::fs::{self, OpenOptions};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
-use crate::presets::{AppliedPreset, SourceVideoEncoding};
+use crate::presets::{AppliedPreset, PresetRequest, RatePolicy, SourceVideoEncoding};
 use ffmpeg_next as ffmpeg;
 use serde::{Deserialize, Serialize};
 use snow_recording_model::{VideoCodec, VideoEncodeConfig, VideoEncodingSpeed};
@@ -31,6 +31,8 @@ use crate::video_quality::smart_quality_bitrate_bps;
 pub const DIRECT_STAGING_PREFIX: &str = ".snow-recording-direct-";
 const STALE_STAGING_AGE: Duration = Duration::from_secs(24 * 60 * 60);
 mod audio_only;
+mod conversion;
+use conversion::Conversion;
 mod recovery;
 pub(crate) use recovery::remux;
 mod staged_output;
@@ -38,8 +40,8 @@ pub use audio_only::AudioOnlyEncoder;
 pub(crate) use staged_output::ClipStaging;
 use staged_output::StagedOutput;
 
-/// Reuse policy for fully composed RGBA input. Coalescing retains presentation
-/// time by extending the pending image until the next changed image or endpoint.
+/// Reuse policy for composed RGBA input and prepared offline MP4 frames.
+/// Coalescing extends the pending image until the next change or endpoint.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum VideoFrameReuse {
     /// Encode every submitted image.
@@ -120,6 +122,61 @@ pub struct StreamingEncoderConfig {
     pub audio: Vec<StreamingAudioConfig>,
 }
 
+/// Pixel transport and color policy are selected together. The source codec's
+/// rate and preset hints are independent of the pixels being submitted.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum VideoInput {
+    Rgba,
+    SrgbRgba,
+    Hdr10P010,
+    #[cfg(target_os = "macos")]
+    Native(snow_media::PixelFormat),
+}
+
+impl VideoInput {
+    fn validate(
+        self,
+        config: &StreamingEncoderConfig,
+        _purpose: VideoEncoderPurpose,
+    ) -> Result<()> {
+        #[cfg(target_os = "macos")]
+        if let Self::Native(format) = self {
+            use snow_media::PixelFormat;
+            if _purpose == VideoEncoderPurpose::OfflineOutput {
+                return Err(RecordingExportError::InvalidConfig(
+                    "offline output cannot use the bounded live GPU surface pool".into(),
+                ));
+            }
+            if config.format != ExportFormat::Mp4
+                || config.execution_mode == ExportExecutionMode::SoftwareOnly
+                || !(format == PixelFormat::Nv12
+                    || (format == PixelFormat::P010 && config.codec == VideoCodec::H265))
+            {
+                return Err(RecordingExportError::InvalidConfig(
+                    "native input requires hardware MP4 with NV12 SDR or HEVC P010 HDR10".into(),
+                ));
+            }
+        }
+        if self == Self::SrgbRgba && config.format != ExportFormat::Mp4 {
+            return Err(RecordingExportError::InvalidConfig(
+                "sRGB recording input requires MP4".into(),
+            ));
+        }
+        #[cfg(not(feature = "hdr-encoding"))]
+        {
+            let hdr = self == Self::Hdr10P010;
+            #[cfg(target_os = "macos")]
+            let hdr = hdr || self == Self::Native(snow_media::PixelFormat::P010);
+            if hdr {
+                return Err(RecordingExportError::InvalidConfig(
+                    "HDR encoding is not enabled in this recording profile".into(),
+                ));
+            }
+        }
+        Ok(())
+    }
+}
+
 /// Startup policies separate from the stable streaming configuration. This
 /// builder contains only Rust configuration; create it on any thread and open
 /// the encoder on its owning thread with `create`.
@@ -136,9 +193,7 @@ pub struct StreamingEncoderBuilder {
     cpu_input_format_hint: Option<ffmpeg::format::Pixel>,
     #[cfg(windows)]
     gpu_input: Option<crate::gpu::GpuInputConfig>,
-    #[cfg(target_os = "macos")]
-    native_input: Option<snow_media::PixelFormat>,
-    cpu_hdr_input: bool,
+    input: VideoInput,
 }
 
 impl From<StreamingEncoderConfig> for StreamingEncoderBuilder {
@@ -155,9 +210,7 @@ impl From<StreamingEncoderConfig> for StreamingEncoderBuilder {
             cpu_input_format_hint: None,
             #[cfg(windows)]
             gpu_input: None,
-            #[cfg(target_os = "macos")]
-            native_input: None,
-            cpu_hdr_input: false,
+            input: VideoInput::Rgba,
         }
     }
 }
@@ -168,20 +221,38 @@ impl StreamingEncoderBuilder {
         self.cpu_input_format_hint = Some(format);
         self
     }
+    /// Encode full-range sRGB desktop pixels as left-sited BT.709 video.
+    #[cfg(target_os = "macos")]
+    pub fn srgb_input(mut self) -> Self {
+        self.input = VideoInput::SrgbRgba;
+        self
+    }
+    /// Accept completed NV12 SDR or P010 HDR10 surfaces for live MP4.
+    /// Convert BGRA with the recording compositor before submission.
     #[cfg(target_os = "macos")]
     pub fn native_input(mut self, format: snow_media::PixelFormat) -> Self {
-        self.native_input = Some(format);
-        self.cpu_hdr_input = false;
+        self.input = VideoInput::Native(format);
         self
     }
     /// CPU P010 input already rendered as BT.2020/PQ. No SDR relabeling.
-    /// Creation rejects this input when the `hdr-encoding` capability is disabled.
+    /// Creation rejects this input when the HDR capability is disabled.
     pub fn hdr10_cpu_input(mut self) -> Self {
-        #[cfg(target_os = "macos")]
-        {
-            self.native_input = None;
+        self.input = VideoInput::Hdr10P010;
+        self
+    }
+    /// Both editable bundle versions render from the manifest's source color.
+    /// HDR10 rendered to SDR produces sRGB desktop pixels.
+    pub(crate) fn bundle_input(self, color: snow_media::ColorDescription) -> Self {
+        let hdr = color == snow_media::ColorDescription::HDR10;
+        if crate::preserves_hdr_output(hdr, self.config.format, self.config.codec) {
+            return self.hdr10_cpu_input();
         }
-        self.cpu_hdr_input = true;
+        #[cfg(target_os = "macos")]
+        if self.config.format == ExportFormat::Mp4
+            && (hdr || color.transfer == snow_media::TransferFunction::Srgb)
+        {
+            return self.srgb_input();
+        }
         self
     }
     /// A high-quality, bounded-delay clean source for deterministic later rendering.
@@ -196,8 +267,8 @@ impl StreamingEncoderBuilder {
     pub fn offline_output(self) -> Self {
         self.offline_output_with_preset(None)
     }
-    /// Use the offline encoding profile and optionally increase compression
-    /// effort for MP4 output.
+    /// Use the offline profile. A preset requests compact MP4 output, which
+    /// increases effort when possible and reduces quality for separate copies.
     pub fn offline_output_with_preset(mut self, preset: Option<VideoEncodingSpeed>) -> Self {
         self.purpose = VideoEncoderPurpose::OfflineOutput;
         self.export_preset = preset;
@@ -236,9 +307,14 @@ impl StreamingEncoderBuilder {
             self.gpu_input = None;
         }
         #[cfg(target_os = "macos")]
-        {
-            self.cpu_hdr_input |= self.native_input == Some(snow_media::PixelFormat::P010);
-            self.native_input = None;
+        if let VideoInput::Native(format) = self.input {
+            self.input = match format {
+                snow_media::PixelFormat::P010 => VideoInput::Hdr10P010,
+                snow_media::PixelFormat::Bgra8 | snow_media::PixelFormat::Nv12 => {
+                    VideoInput::SrgbRgba
+                }
+                _ => VideoInput::Rgba,
+            };
         }
         // Keep this mutable on platforms with native surfaces only.
         #[cfg(not(any(windows, target_os = "macos")))]
@@ -271,17 +347,7 @@ impl StreamingEncoderBuilder {
                 "M4A requires the audio-only encoder".into(),
             ));
         }
-        #[cfg(not(feature = "hdr-encoding"))]
-        {
-            let hdr_input = self.cpu_hdr_input;
-            #[cfg(target_os = "macos")]
-            let hdr_input = hdr_input || self.native_input == Some(snow_media::PixelFormat::P010);
-            if hdr_input {
-                return Err(RecordingExportError::InvalidConfig(
-                    "HDR encoding is not enabled in this recording profile".into(),
-                ));
-            }
-        }
+        self.input.validate(&self.config, self.purpose)?;
         if self
             .audio_input_channels
             .is_some_and(|channels| channels == 0)
@@ -304,7 +370,7 @@ impl StreamingEncoderBuilder {
                 "offline output cannot use the bounded live GPU surface pool".into(),
             ));
         }
-        if self.recoverable && self.cpu_hdr_input {
+        if self.recoverable && !matches!(self.input, VideoInput::Rgba | VideoInput::SrgbRgba) {
             return Err(RecordingExportError::InvalidConfig(
                 "native input recovery is not available".into(),
             ));
@@ -323,9 +389,7 @@ impl StreamingEncoderBuilder {
             self.cpu_input_format_hint,
             #[cfg(windows)]
             self.gpu_input,
-            #[cfg(target_os = "macos")]
-            self.native_input,
-            self.cpu_hdr_input,
+            self.input,
         )
     }
 }
@@ -455,31 +519,6 @@ pub struct StreamingEncoderReport {
     pub dropped_audio_frames: u64,
 }
 
-/// Read the initialized context's worker setting. Zero/unknown automatic
-/// settings remain unknown instead of being reported as zero active workers.
-///
-/// # Safety
-/// `context` must refer to a live initialized SwsContext for the duration of this call.
-pub(crate) unsafe fn swscale_thread_count(
-    context: *const ffmpeg::ffi::SwsContext,
-) -> Option<usize> {
-    let mut count = 0i64;
-    // SAFETY: the caller keeps the SwsContext alive; FFmpeg only reads options.
-    let code = unsafe {
-        ffmpeg::ffi::av_opt_get_int(
-            context.cast_mut().cast(),
-            c"threads".as_ptr(),
-            0,
-            &mut count,
-        )
-    };
-    if code >= 0 && count > 0 {
-        usize::try_from(count).ok()
-    } else {
-        None
-    }
-}
-
 struct PendingFrame {
     pts: i64,
     last_observed_pts: i64,
@@ -552,7 +591,7 @@ impl StreamingVideoEncoder {
 
 pub struct StreamingEncoder {
     pub(crate) applied_preset: Option<AppliedPreset>,
-    compact_mp4: bool,
+    offline_mp4: bool,
     format: ExportFormat,
     loop_images: bool,
     #[cfg(any(test, feature = "bench-experiments"))]
@@ -567,12 +606,8 @@ pub struct StreamingEncoder {
     stream_index: usize,
     stream_time_base: ffmpeg::Rational,
     last_video_mux_dts: Option<i64>,
-    frame_converter: Option<crate::frame_converter::FrameConverter>,
-    scaler: Option<crate::output_scaler::OutputScaler>,
-    #[cfg(target_os = "macos")]
-    native_input: Option<snow_media::PixelFormat>,
-    #[cfg(feature = "hdr-encoding")]
-    cpu_hdr_input: bool,
+    conversion: Conversion,
+    input: VideoInput,
     #[cfg(windows)]
     hardware_frames: Option<crate::gpu::HardwareFrames>,
     #[cfg(feature = "hdr-encoding")]
@@ -596,19 +631,16 @@ pub struct StreamingEncoder {
 impl StreamingEncoder {
     #[inline]
     fn uses_hdr_input(&self) -> bool {
-        #[cfg(feature = "hdr-encoding")]
-        {
-            self.cpu_hdr_input
-        }
-        #[cfg(not(feature = "hdr-encoding"))]
-        {
-            false
-        }
+        cfg!(feature = "hdr-encoding") && self.input == VideoInput::Hdr10P010
+    }
+
+    pub(crate) fn uses_srgb_input(&self) -> bool {
+        self.input == VideoInput::SrgbRgba
     }
 
     #[cfg(target_os = "macos")]
     pub fn poll_native_packets(&mut self) -> Result<()> {
-        if self.native_input.is_some() {
+        if matches!(self.input, VideoInput::Native(_)) {
             self.drain_available_packets()?;
         }
         Ok(())
@@ -670,8 +702,7 @@ impl StreamingEncoder {
         audio_input_channels: Option<u16>,
         cpu_input_format_hint: Option<ffmpeg::format::Pixel>,
         #[cfg(windows)] gpu_input: Option<crate::gpu::GpuInputConfig>,
-        #[cfg(target_os = "macos")] native_input: Option<snow_media::PixelFormat>,
-        cpu_hdr_input: bool,
+        input: VideoInput,
     ) -> Result<Self> {
         config
             .validate()
@@ -691,9 +722,7 @@ impl StreamingEncoder {
             cpu_input_format_hint,
             #[cfg(windows)]
             gpu_input,
-            #[cfg(target_os = "macos")]
-            native_input,
-            cpu_hdr_input,
+            input,
             false,
         )
     }
@@ -709,13 +738,12 @@ impl StreamingEncoder {
         audio_input_channels: Option<u16>,
         cpu_input_format_hint: Option<ffmpeg::format::Pixel>,
         #[cfg(windows)] gpu_input: Option<crate::gpu::GpuInputConfig>,
-        #[cfg(target_os = "macos")] native_input: Option<snow_media::PixelFormat>,
-        cpu_hdr_input: bool,
+        input: VideoInput,
         fragmented: bool,
     ) -> Result<Self> {
         // Make HDR-only encoder selection, conversion and fallback branches
         // unreachable in SDR builds, including callers inside recovery.
-        let cpu_hdr_input = cfg!(feature = "hdr-encoding") && cpu_hdr_input;
+        let cpu_hdr_input = cfg!(feature = "hdr-encoding") && input == VideoInput::Hdr10P010;
         let staging_path = staging.path();
         let mut output = ffmpeg::format::output(&staging_path).map_err(|error| {
             RecordingExportError::Export(format!(
@@ -744,12 +772,22 @@ impl StreamingEncoder {
         #[cfg(windows)]
         let gpu_enabled = hardware_frames.is_some();
         #[cfg(target_os = "macos")]
-        let gpu_enabled = native_input.is_some();
+        let gpu_enabled = matches!(input, VideoInput::Native(_));
         #[cfg(not(any(windows, target_os = "macos")))]
         let gpu_enabled = false;
         let export_preset = export_preset.filter(|_| {
             config.format == ExportFormat::Mp4 && purpose == VideoEncoderPurpose::OfflineOutput
         });
+        let request = PresetRequest {
+            base: config.video.speed,
+            export: export_preset,
+        };
+        let rate = match source_encoding {
+            Some(source) => source.rate,
+            None if request.compact() => RatePolicy::Compact { target_rate: None },
+            None => RatePolicy::CaptureQuality,
+        };
+        let (effective_video, target_rate) = rate.resolve(config.video);
         let (opened, requested_video_encoder, video_encoder, pixel_format) = if config.format
             == ExportFormat::Gif
         {
@@ -801,20 +839,7 @@ impl StreamingEncoder {
                     })?;
             }
             #[cfg(target_os = "macos")]
-            if let Some(format) = native_input {
-                if config.format != ExportFormat::Mp4
-                    || config.execution_mode == ExportExecutionMode::SoftwareOnly
-                    || !matches!(
-                        format,
-                        snow_media::PixelFormat::Bgra8 | snow_media::PixelFormat::P010
-                    )
-                    || (format == snow_media::PixelFormat::P010 && config.codec != VideoCodec::H265)
-                {
-                    return Err(RecordingExportError::InvalidConfig(
-                        "native input requires hardware MP4 with BGRA SDR or HEVC P010 HDR10"
-                            .into(),
-                    ));
-                }
+            if gpu_enabled {
                 video_codec = ffmpeg::encoder::find_by_name(match config.codec {
                     VideoCodec::H264 => "h264_videotoolbox",
                     VideoCodec::H265 => "hevc_videotoolbox",
@@ -831,50 +856,31 @@ impl StreamingEncoder {
                 ));
             }
             let requested_video_encoder = video_codec.name().to_owned();
-            let mut pixel_format = choose_video_pixel_format(
-                config.format,
-                video_codec.video().map_err(|error| {
-                    RecordingExportError::Encode(format!(
-                        "selected streaming codec is not a video encoder: {error}"
-                    ))
-                })?,
-                cpu_input_format_hint,
-                config.execution_mode,
-            );
-            let hdr_pixel_error = if cpu_hdr_input {
-                match crate::hdr::pixel_format(
-                    video_codec
-                        .video()
-                        .map_err(|e| RecordingExportError::Encode(e.to_string()))?,
-                ) {
-                    Ok(pixel) => {
-                        pixel_format = pixel;
-                        None
-                    }
-                    Err(error) => Some(error),
+            // Quality and the bitrate budget stay fixed across codec and profile retries.
+            let bit_rate = target_rate.or_else(|| {
+                if config.format.is_animated_image() {
+                    return None;
                 }
-            } else {
-                None
-            };
-            #[cfg(windows)]
-            if let Some(frames) = &hardware_frames {
-                pixel_format = frames.pixel_format();
-            }
-            #[cfg(target_os = "macos")]
-            if native_input.is_some() {
-                pixel_format = ffmpeg::format::Pixel::VIDEOTOOLBOX;
-            }
+                let bitrate = smart_quality_bitrate_bps(
+                    config.width,
+                    config.height,
+                    config.fps,
+                    &effective_video,
+                    false,
+                );
+                Some(if purpose == VideoEncoderPurpose::RecordingSource {
+                    bitrate.saturating_mul(2).clamp(1_200_000, 240_000_000)
+                } else {
+                    bitrate
+                })
+            });
             let open_encoder = |codec: ffmpeg::Codec,
                                 pixel: ffmpeg::format::Pixel,
                                 purpose: VideoEncoderPurpose,
                                 preset: Option<VideoEncodingSpeed>|
-             -> Result<ffmpeg::encoder::video::Encoder> {
-                let mut effective_video = config.video;
-                if export_preset.is_some() {
-                    // At the default slider setting this is two CRF steps. Keep the
-                    // slider monotonic and use the same quality policy on fallback.
-                    effective_video = crate::presets::compact_video_config(effective_video);
-                }
+             -> crate::codec::EncoderOpenResult<
+                ffmpeg::encoder::video::Encoder,
+            > {
                 let mut encoder = ffmpeg::codec::context::Context::new_with_codec(codec)
                     .encoder()
                     .video()
@@ -893,47 +899,27 @@ impl StreamingEncoder {
                 encoder.set_width(config.width);
                 encoder.set_height(config.height);
                 encoder.set_format(pixel);
-                #[cfg(target_os = "macos")]
-                if let Some(format) = native_input {
-                    unsafe {
-                        (*encoder.as_mut_ptr()).sw_pix_fmt = match format {
-                            snow_media::PixelFormat::P010 => {
-                                ffmpeg::ffi::AVPixelFormat::AV_PIX_FMT_P010LE
-                            }
-                            _ => ffmpeg::ffi::AVPixelFormat::AV_PIX_FMT_BGRA,
-                        };
-                    }
-                }
                 encoder.set_time_base(video_time_base);
                 encoder.set_frame_rate(Some(video_frame_rate));
-                if !config.format.is_animated_image() {
-                    unsafe {
-                        let context = encoder.as_mut_ptr();
-                        (*context).color_range = ffmpeg::ffi::AVColorRange::AVCOL_RANGE_MPEG;
-                        (*context).colorspace = ffmpeg::ffi::AVColorSpace::AVCOL_SPC_BT709;
-                        (*context).color_primaries = ffmpeg::ffi::AVColorPrimaries::AVCOL_PRI_BT709;
-                        (*context).color_trc =
-                            ffmpeg::ffi::AVColorTransferCharacteristic::AVCOL_TRC_BT709;
+                match input {
+                    VideoInput::Rgba if !config.format.is_animated_image() => {
+                        let transfer = if source_encoding.is_some_and(|video| video.srgb) {
+                            ffmpeg::color::TransferCharacteristic::IEC61966_2_1
+                        } else {
+                            ffmpeg::color::TransferCharacteristic::BT709
+                        };
+                        crate::hdr::context(&mut encoder, transfer);
                     }
-                }
-                #[cfg(target_os = "macos")]
-                if native_input == Some(snow_media::PixelFormat::Bgra8) {
-                    unsafe {
-                        (*encoder.as_mut_ptr()).color_trc =
-                            ffmpeg::ffi::AVColorTransferCharacteristic::AVCOL_TRC_IEC61966_2_1;
+                    VideoInput::Rgba => {}
+                    VideoInput::Hdr10P010 => crate::hdr::context(
+                        &mut encoder,
+                        ffmpeg::color::TransferCharacteristic::SMPTE2084,
+                    ),
+                    VideoInput::SrgbRgba => crate::hdr::srgb_video_context(&mut encoder),
+                    #[cfg(target_os = "macos")]
+                    VideoInput::Native(format) => {
+                        crate::videotoolbox::configure(&mut encoder, format)
                     }
-                }
-                if source_encoding.is_some_and(|video| video.srgb) {
-                    encoder.set_color_transfer_characteristic(
-                        ffmpeg::color::TransferCharacteristic::IEC61966_2_1,
-                    );
-                }
-                if cpu_hdr_input {
-                    crate::hdr::context(&mut encoder, true);
-                }
-                #[cfg(target_os = "macos")]
-                if native_input == Some(snow_media::PixelFormat::P010) {
-                    crate::hdr::context(&mut encoder, true);
                 }
                 // Resolve against the codec being opened, never an already-opened
                 // hardware context's effective thread count. The fallback may also
@@ -949,23 +935,8 @@ impl StreamingEncoder {
                     encode_threads,
                     ffmpeg::codec::threading::Type::Frame,
                 );
-                let mut target_rate = None;
-                if !config.format.is_animated_image() {
-                    let bitrate = smart_quality_bitrate_bps(
-                        config.width,
-                        config.height,
-                        config.fps,
-                        &effective_video,
-                        false,
-                    );
-                    target_rate = source_encoding.and_then(|video| video.target_rate);
-                    encoder.set_bit_rate(if let Some(target) = target_rate {
-                        target
-                    } else if purpose == VideoEncoderPurpose::RecordingSource {
-                        bitrate.saturating_mul(2).clamp(1_200_000, 240_000_000)
-                    } else {
-                        bitrate
-                    });
+                if let Some(rate) = bit_rate {
+                    encoder.set_bit_rate(rate);
                 }
                 if global_header {
                     encoder.set_flags(ffmpeg::codec::Flags::GLOBAL_HEADER);
@@ -987,7 +958,7 @@ impl StreamingEncoder {
                     purpose,
                     crate::codec::VideoRateControl {
                         fps: config.fps,
-                        compact: export_preset.is_some(),
+                        compact: request.compact(),
                         target_rate,
                     },
                     surface_capacity,
@@ -995,7 +966,42 @@ impl StreamingEncoder {
                 )
             };
 
-            let make_encoder = |codec: ffmpeg::Codec, pixel| {
+            // Resolve the converter and codec together on every attempt. An incompatible
+            // hardware layout must still allow another encoder or the software fallback.
+            let select_pixel = |codec: ffmpeg::Codec, mode| -> Result<ffmpeg::format::Pixel> {
+                #[cfg(windows)]
+                if let Some(frames) = &hardware_frames {
+                    return Ok(frames.pixel_format());
+                }
+                #[cfg(target_os = "macos")]
+                if gpu_enabled {
+                    return Ok(ffmpeg::format::Pixel::VIDEOTOOLBOX);
+                }
+                let video = codec.video().map_err(|error| {
+                    RecordingExportError::Encode(format!(
+                        "invalid video encoder {}: {error}",
+                        codec.name()
+                    ))
+                })?;
+                if cpu_hdr_input {
+                    return crate::hdr::pixel_format(video);
+                }
+                if input == VideoInput::SrgbRgba {
+                    return crate::frame_converter::srgb_pixel_format(
+                        video,
+                        cpu_input_format_hint,
+                        mode,
+                    );
+                }
+                Ok(choose_video_pixel_format(
+                    config.format,
+                    video,
+                    cpu_input_format_hint,
+                    mode,
+                ))
+            };
+            let make_encoder = |codec: ffmpeg::Codec, mode| {
+                let pixel = select_pixel(codec, mode)?;
                 let hardware = is_hardware_video_encoder(&codec);
                 crate::codec::open_with_hardware_compatibility(purpose, hardware, |profile| {
                     let open = |preset| {
@@ -1008,29 +1014,19 @@ impl StreamingEncoder {
                             .flatten();
                         Ok((encoder, applied))
                     };
-                    let Some(preset) = export_preset else {
-                        return open(None);
-                    };
-                    if hardware {
-                        crate::presets::open_with_higher_effort(codec.name(), profile, preset, open)
-                    } else if preset > config.video.speed {
-                        open(Some(preset)).or_else(|_| open(None))
-                    } else {
-                        open(None)
-                    }
+                    crate::presets::open_encoder(codec.name(), profile, request, open)
                 })
+                .map(|(encoder, applied)| (encoder, applied, pixel))
             };
 
-            let primary = if let Some(error) = hdr_pixel_error {
-                Err(error)
-            } else if force_hardware_failure && is_hardware_video_encoder(&video_codec) {
+            let primary = if force_hardware_failure && is_hardware_video_encoder(&video_codec) {
                 Err(RecordingExportError::Encode(
                     "benchmark forced hardware initialization failure".into(),
                 ))
             } else {
-                make_encoder(video_codec, pixel_format)
+                make_encoder(video_codec, config.execution_mode)
             };
-            let (encoder, applied) = match primary {
+            let (encoder, applied, pixel_format) = match primary {
                 Ok(encoder) => encoder,
                 Err(primary_error)
                     if !gpu_enabled
@@ -1043,37 +1039,14 @@ impl StreamingEncoder {
                             if candidate.name() == video_codec.name() {
                                 continue;
                             }
-                            let pixel = choose_video_pixel_format(
-                                config.format,
-                                candidate.video().map_err(|error| {
-                                    RecordingExportError::Encode(error.to_string())
-                                })?,
-                                cpu_input_format_hint,
-                                config.execution_mode,
-                            );
-                            let pixel = if cpu_hdr_input {
-                                // An 8-bit-only MFT must not prevent the remaining
-                                // candidates or libx265 from preserving HDR10.
-                                let Ok(pixel) =
-                                    crate::hdr::pixel_format(candidate.video().map_err(
-                                        |error| RecordingExportError::Encode(error.to_string()),
-                                    )?)
-                                else {
-                                    continue;
-                                };
-                                pixel
-                            } else {
-                                pixel
-                            };
-                            if let Ok(encoder) = make_encoder(candidate, pixel) {
-                                opened_hardware = Some((candidate, pixel, encoder));
+                            if let Ok(encoder) = make_encoder(candidate, config.execution_mode) {
+                                opened_hardware = Some((candidate, encoder));
                                 break;
                             }
                         }
                     }
-                    if let Some((codec, pixel, encoder)) = opened_hardware {
+                    if let Some((codec, encoder)) = opened_hardware {
                         video_codec = codec;
-                        pixel_format = pixel;
                         encoder
                     } else {
                         if config.execution_mode == ExportExecutionMode::HardwareOnly {
@@ -1088,24 +1061,8 @@ impl StreamingEncoder {
                             ExportExecutionMode::SoftwareOnly,
                             config.software_h264_priority,
                         )?;
-                        pixel_format = choose_video_pixel_format(
-                            config.format,
-                            video_codec.video().map_err(|error| {
-                                RecordingExportError::Encode(format!(
-                                    "fallback streaming codec is not a video encoder: {error}"
-                                ))
-                            })?,
-                            cpu_input_format_hint,
-                            ExportExecutionMode::SoftwareOnly,
-                        );
-                        if cpu_hdr_input {
-                            pixel_format = crate::hdr::pixel_format(
-                                video_codec
-                                    .video()
-                                    .map_err(|e| RecordingExportError::Encode(e.to_string()))?,
-                            )?;
-                        }
-                        make_encoder(video_codec, pixel_format).map_err(|_| primary_error)?
+                        make_encoder(video_codec, ExportExecutionMode::SoftwareOnly)
+                            .map_err(|_| primary_error)?
                     }
                 }
                 Err(error) => return Err(error),
@@ -1213,6 +1170,12 @@ impl StreamingEncoder {
                     crate::presets::EXPORT_PRESET_KEY,
                     &(speed as u8).to_string(),
                 );
+                if request.base > speed {
+                    metadata.set(
+                        crate::presets::EXPORT_BASE_KEY,
+                        &(request.base as u8).to_string(),
+                    );
+                }
             }
             if let Some(preset) = &applied_preset {
                 metadata.set(crate::presets::METADATA_KEY, &preset.encode());
@@ -1253,11 +1216,6 @@ impl StreamingEncoder {
                     )
                 })?;
         }
-        let cpu_format = if cpu_hdr_input {
-            ffmpeg::format::Pixel::P010LE
-        } else {
-            ffmpeg::format::Pixel::RGBA
-        };
         // Keep source colors until GIF submission, including prepared frames
         // from editing. Quantizing in a scaler would lose RGB change identity.
         let gif = if config.format == ExportFormat::Gif {
@@ -1269,44 +1227,19 @@ impl StreamingEncoder {
         } else {
             None
         };
-        let mut scaler = if gpu_enabled {
-            None
+        let conversion = if gpu_enabled {
+            Conversion::Surface
         } else {
-            Some(
-                crate::output_scaler::OutputScaler::get(
-                    cpu_format,
-                    config.width,
-                    config.height,
-                    pixel_format,
-                    config.width,
-                    config.height,
-                    ffmpeg::software::scaling::flag::Flags::BICUBIC,
-                )
-                .map_err(|error| {
-                    RecordingExportError::Encode(format!(
-                        "failed to create streaming RGBA scaler: {error}"
-                    ))
-                })?,
-            )
+            Conversion::cpu(
+                input,
+                config.format,
+                config.width,
+                config.height,
+                pixel_format,
+                0,
+            )?
         };
-        if !config.format.is_animated_image()
-            && let Some(scaler) = scaler.as_mut()
-        {
-            // RGB capture is full-range; hardware and software use the same
-            // limited-range BT.709 matrix and encoder color interpretation.
-            if cpu_format == ffmpeg::format::Pixel::P010LE {
-                crate::hdr::scaler_colors(scaler, true, false)?;
-            } else {
-                unsafe {
-                    configure_bt709_scaler(scaler.as_mut_ptr())?;
-                }
-            }
-        }
-
-        // SAFETY: the initialized scaler exclusively owns this live context.
-        let effective_conversion_threads = scaler
-            .as_ref()
-            .and_then(|scaler| unsafe { swscale_thread_count(scaler.as_ptr()) });
+        let (backend, effective_conversion_threads) = conversion.details();
         let report = StreamingEncoderReport::default();
         #[cfg(feature = "bench-timing")]
         let report = {
@@ -1326,7 +1259,8 @@ impl StreamingEncoder {
         });
         Ok(Self {
             applied_preset,
-            compact_mp4: export_preset.is_some(),
+            offline_mp4: config.format == ExportFormat::Mp4
+                && purpose == VideoEncoderPurpose::OfflineOutput,
             format: config.format,
             loop_images: config.loop_animated_images,
             #[cfg(any(test, feature = "bench-experiments"))]
@@ -1343,16 +1277,12 @@ impl StreamingEncoder {
             stream_index,
             stream_time_base,
             last_video_mux_dts: None,
-            scaler,
-            #[cfg(target_os = "macos")]
-            native_input,
-            #[cfg(feature = "hdr-encoding")]
-            cpu_hdr_input,
+            conversion,
+            input,
             #[cfg(feature = "hdr-encoding")]
             hdr_source: None,
             #[cfg(windows)]
             hardware_frames,
-            frame_converter: None,
             encode_frame: if gpu_enabled {
                 ffmpeg::frame::Video::empty()
             } else {
@@ -1373,16 +1303,7 @@ impl StreamingEncoder {
                 video_encoder,
                 pixel_format: format!("{pixel_format:?}"),
                 conversion_threads: 0,
-                conversion_backend: if gpu_enabled {
-                    if cfg!(target_os = "macos") {
-                        "native_surface"
-                    } else {
-                        "d3d11_video_processor"
-                    }
-                } else {
-                    "legacy_sws_scale"
-                }
-                .into(),
+                conversion_backend: backend.into(),
                 effective_conversion_threads,
                 effective_encode_threads,
                 hardware_fallback: config.prefer_hardware_h264 && !used_hardware_video_encoder,
@@ -1414,7 +1335,7 @@ impl StreamingEncoder {
                 ))
             };
         }
-        if self.scaler.is_none() {
+        if matches!(self.conversion, Conversion::Surface) {
             return if threads == 0 {
                 Ok(())
             } else {
@@ -1428,36 +1349,21 @@ impl StreamingEncoder {
                 "conversion workers require an unstarted encoder and at most four threads".into(),
             ));
         }
-        self.frame_converter = if threads == 0 {
-            None
-        } else {
-            Some(crate::frame_converter::FrameConverter::new(
-                self.width,
-                self.height,
-                self.encode_frame.format(),
-                threads,
-            )?)
-        };
+        if self.report.conversion_threads == threads {
+            return Ok(());
+        }
+        self.conversion = Conversion::cpu(
+            self.input,
+            self.format,
+            self.width,
+            self.height,
+            self.encode_frame.format(),
+            threads,
+        )?;
+        let (backend, effective) = self.conversion.details();
         self.report.conversion_threads = threads;
-        if self.encoder.ffmpeg().is_some_and(|encoder| {
-            // SAFETY: the encoder owns this live codec context.
-            unsafe { (*encoder.as_ptr()).colorspace == ffmpeg::ffi::AVColorSpace::AVCOL_SPC_BT709 }
-        }) && let Some(converter) = self.frame_converter.as_mut()
-        {
-            converter.use_bt709()?;
-        }
-        self.report.conversion_backend = if self.frame_converter.is_some() {
-            "owned_sws_scale_frame"
-        } else {
-            "legacy_sws_scale"
-        }
-        .into();
-        self.report.effective_conversion_threads = if let Some(converter) = &self.frame_converter {
-            converter.thread_count()
-        } else {
-            // SAFETY: the initialized scaler owns its live context.
-            unsafe { swscale_thread_count(self.scaler.as_ref().expect("CPU scaler").as_ptr()) }
-        };
+        self.report.conversion_backend = backend.into();
+        self.report.effective_conversion_threads = effective;
         Ok(())
     }
 
@@ -1522,7 +1428,7 @@ impl StreamingEncoder {
                 "HDR encoder requires P010 BT.2020/PQ input".into(),
             ));
         }
-        if self.scaler.is_none() {
+        if matches!(self.conversion, Conversion::Surface) {
             return Err(RecordingExportError::InvalidConfig(
                 "GPU encoder requires a GPU surface".into(),
             ));
@@ -1828,13 +1734,7 @@ impl StreamingEncoder {
         }
         crate::hdr::frame(source, true);
         ensure_video_frame_writable(&mut self.encode_frame)?;
-        self.scaler
-            .as_mut()
-            .ok_or_else(|| {
-                RecordingExportError::InvalidConfig("HDR CPU scaler unavailable".into())
-            })?
-            .run(source, &mut self.encode_frame)
-            .map_err(|error| RecordingExportError::Encode(error.to_string()))?;
+        self.conversion.run(source, &mut self.encode_frame)?;
         crate::hdr::frame(&mut self.encode_frame, true);
         // av_frame_ref shares immutable pixels until the encoder releases them.
         // make_writable above allocates only when the previous lease is retained.
@@ -1871,7 +1771,7 @@ impl StreamingEncoder {
                 "encoder is closed".into(),
             ));
         }
-        if self.native_input != Some(image.format())
+        if self.input != VideoInput::Native(image.format())
             || image.size().width != self.width
             || image.size().height != self.height
         {
@@ -1879,8 +1779,7 @@ impl StreamingEncoder {
                 "native frame does not match encoder layout".into(),
             ));
         }
-        let native = crate::videotoolbox::frame(image)?;
-        self.admit_prepared_frame(pts, native)
+        self.admit_prepared_frame(pts, crate::videotoolbox::frame(image)?)
     }
 
     fn admit_prepared_frame(&mut self, pts: u64, native: ffmpeg::frame::Video) -> Result<()> {
@@ -1939,18 +1838,10 @@ impl StreamingEncoder {
             ));
         }
         ensure_video_frame_writable(&mut self.encode_frame)?;
-        if let Some(converter) = self.frame_converter.as_mut() {
-            converter.convert_frame(frame, &mut self.encode_frame)?;
-        } else {
-            self.scaler
-                .as_mut()
-                .ok_or_else(|| {
-                    RecordingExportError::InvalidConfig("CPU scaler unavailable".into())
-                })?
-                .run(frame, &mut self.encode_frame)
-                .map_err(|error| RecordingExportError::Encode(error.to_string()))?;
+        self.conversion.run(frame, &mut self.encode_frame)?;
+        if !self.uses_srgb_input() {
+            crate::hdr::frame(&mut self.encode_frame, false);
         }
-        crate::hdr::frame(&mut self.encode_frame, false);
         let mut retained = ffmpeg::frame::Video::empty();
         let status =
             unsafe { ffmpeg::ffi::av_frame_ref(retained.as_mut_ptr(), self.encode_frame.as_ptr()) };
@@ -1969,8 +1860,15 @@ impl StreamingEncoder {
     pub fn push_prepared_video_frame_at_pts(
         &mut self,
         pts: u64,
-        mut frame: ffmpeg::frame::Video,
+        frame: ffmpeg::frame::Video,
     ) -> Result<()> {
+        if self.coalesce_prepared_frame(pts, &frame)? {
+            return Ok(());
+        }
+        self.submit_prepared_frame(pts, frame)
+    }
+
+    fn coalesce_prepared_frame(&mut self, pts: u64, frame: &ffmpeg::frame::Video) -> Result<bool> {
         if self.finished
             || self.output.is_none()
             || frame.width() != self.width
@@ -1981,14 +1879,36 @@ impl StreamingEncoder {
                 "prepared frame does not match encoder".into(),
             ));
         }
-        validate_cpu_video_frame(&frame)?;
-        if self.compact_mp4 {
-            // The decoder may pass through the live capture's I/P decisions. Give
-            // the offline encoder its own scene cuts, B-frames and reference structure.
+        // Validate before av_frame_ref can copy unowned storage. Identical decoded
+        // pictures can extend a normal trim's hold without taking another lease.
+        let pixels = validate_cpu_video_frame(frame)?;
+        if self.offline_mp4
+            && self.frame_reuse == VideoFrameReuse::Coalesce
+            && let Some(pending) = &self.pending
+            && pts > pending.last_observed_pts as u64
+            && pending
+                .gpu
+                .as_ref()
+                .is_some_and(|previous| pixels.matches(previous))
+        {
+            self.repeat_video_frame_at_pts(pts, false)?;
+            return Ok(true);
+        }
+        Ok(false)
+    }
+
+    fn submit_prepared_frame(&mut self, pts: u64, mut frame: ffmpeg::frame::Video) -> Result<()> {
+        if self.offline_mp4 {
+            // A trim may start mid-GOP. AMF and the software encoders treat
+            // decoded picture types as commands, even on a different timeline.
             frame.set_kind(ffmpeg::picture::Type::None);
             unsafe { (*frame.as_mut_ptr()).flags &= !ffmpeg::ffi::AV_FRAME_FLAG_KEY };
         }
-        crate::hdr::frame(&mut frame, self.uses_hdr_input());
+        if self.uses_srgb_input() {
+            crate::hdr::srgb_video_frame(&mut frame);
+        } else {
+            crate::hdr::frame(&mut frame, self.uses_hdr_input());
+        }
         self.admit_prepared_frame(pts, frame)
     }
     /// Retain immutable prepared pixels while the caller reuses its frame shell.
@@ -1998,9 +1918,9 @@ impl StreamingEncoder {
         pts: u64,
         frame: &ffmpeg::frame::Video,
     ) -> Result<()> {
-        // av_frame_ref copies pixels when input storage is not reference-counted.
-        // Validate before that call can read an unchecked plane layout.
-        validate_cpu_video_frame(frame)?;
+        if self.coalesce_prepared_frame(pts, frame)? {
+            return Ok(());
+        }
         let mut retained = ffmpeg::frame::Video::empty();
         let status = unsafe { ffmpeg::ffi::av_frame_ref(retained.as_mut_ptr(), frame.as_ptr()) };
         if status < 0 {
@@ -2008,7 +1928,7 @@ impl StreamingEncoder {
                 ffmpeg::Error::from(status).to_string(),
             ));
         }
-        self.push_prepared_video_frame_at_pts(pts, retained)
+        self.submit_prepared_frame(pts, retained)
     }
 
     #[cfg(windows)]
@@ -2058,11 +1978,12 @@ impl StreamingEncoder {
     ) -> Result<()> {
         #[cfg(any(test, feature = "bench-experiments"))]
         self.check_injected_failure(GpuFailureStage::Submission)?;
-        frame.set_pts(Some(pts));
-        unsafe {
-            (*frame.as_mut_ptr()).duration = duration;
-            #[cfg(windows)]
-            if self.hardware_frames.is_some() {
+        set_video_frame_timing(frame, pts, duration);
+        #[cfg(windows)]
+        if self.hardware_frames.is_some() {
+            unsafe {
+                (*frame.as_mut_ptr()).chroma_location =
+                    ffmpeg::ffi::AVChromaLocation::AVCHROMA_LOC_LEFT;
                 (*frame.as_mut_ptr()).color_range = ffmpeg::ffi::AVColorRange::AVCOL_RANGE_MPEG;
                 (*frame.as_mut_ptr()).colorspace = ffmpeg::ffi::AVColorSpace::AVCOL_SPC_BT709;
                 (*frame.as_mut_ptr()).color_primaries =
@@ -2114,7 +2035,7 @@ impl StreamingEncoder {
         #[cfg(feature = "bench-timing")]
         {
             #[cfg(target_os = "macos")]
-            let native_submission = self.native_input.is_some();
+            let native_submission = matches!(self.input, VideoInput::Native(_));
             #[cfg(windows)]
             let native_submission = true;
             if native_submission {
@@ -2177,7 +2098,12 @@ impl StreamingEncoder {
                 // decode order equals presentation order, including held frames.
                 packet.set_dts(packet.pts());
             }
-            self.pending_timed_durations.apply(&mut packet, flushing);
+            let matched = self.pending_timed_durations.apply(&mut packet, flushing);
+            if self.offline_mp4 && !matched {
+                return Err(RecordingExportError::Encode(
+                    "MP4 encoder returned an unexpected picture timestamp".into(),
+                ));
+            }
             #[cfg(feature = "bench-timing")]
             self.report.timings.packet(packet.pts());
             packet.set_stream(self.stream_index);
@@ -2225,8 +2151,7 @@ impl StreamingEncoder {
                     }
                 }
                 let message = format!("video packet mux: {cause}");
-                // Invalid packet timing can change with the encoder's reorder decisions.
-                // Retrying a different bitrate cannot fix a failed output write.
+                // Distinguish invalid packet timing from an output write failure.
                 return Err(match cause {
                     ffmpeg::Error::Other {
                         errno: ffmpeg::error::EINVAL,
@@ -2518,6 +2443,11 @@ impl StreamingEncoder {
             )?;
         }
         self.drain_packets(true)?;
+        if self.offline_mp4 && !self.pending_timed_durations.is_empty() {
+            return Err(RecordingExportError::Encode(
+                "MP4 encoder did not return every submitted picture".into(),
+            ));
+        }
         {
             let output = self.output.as_mut().ok_or_else(|| {
                 RecordingExportError::Encode("streaming output is already closed".to_string())
@@ -2623,15 +2553,8 @@ impl StreamingEncoder {
                 .record("encode.writable", convert_started);
             #[cfg(feature = "bench-timing")]
             let color_started = std::time::Instant::now();
-            if let Some(converter) = self.frame_converter.as_mut() {
-                pending.rgba =
-                    converter.convert(std::mem::take(&mut pending.rgba), &mut self.encode_frame)?;
-            } else {
-                self.scaler
-                    .as_mut()
-                    .expect("CPU scaler")
-                    .run_owned_rgba(&pending.rgba, &mut self.encode_frame)?;
-            }
+            self.conversion
+                .run_owned(&mut pending.rgba, &mut self.encode_frame)?;
             #[cfg(feature = "bench-timing")]
             self.report
                 .timings
@@ -2645,7 +2568,7 @@ impl StreamingEncoder {
                 self.report.timings.cpu_conversions += 1;
             }
         }
-        self.encode_frame.set_pts(Some(pending.pts));
+        set_video_frame_timing(&mut self.encode_frame, pending.pts, duration);
         #[cfg(feature = "bench-timing")]
         {
             self.report.timings.encoded_pts.push(pending.pts);
@@ -2687,6 +2610,12 @@ impl StreamingEncoder {
         self.report.encoded_frames = self.report.encoded_frames.saturating_add(1);
         Ok(())
     }
+}
+
+fn set_video_frame_timing(frame: &mut ffmpeg::frame::Video, pts: i64, duration: i64) {
+    frame.set_pts(Some(pts));
+    // SAFETY: We own the frame header. Both values are in encoder time-base ticks.
+    unsafe { (*frame.as_mut_ptr()).duration = duration };
 }
 
 fn video_mux_failure_message(
@@ -2806,22 +2735,6 @@ mod submission_tests {
             );
         }
     }
-}
-
-/// # Safety
-/// `context` is a live, exclusively owned, initialized SwsContext.
-pub(crate) unsafe fn configure_bt709_scaler(context: *mut ffmpeg::ffi::SwsContext) -> Result<()> {
-    let code = unsafe {
-        let matrix = ffmpeg::ffi::sws_getCoefficients(ffmpeg::ffi::SWS_CS_ITU709);
-        ffmpeg::ffi::sws_setColorspaceDetails(context, matrix, 1, matrix, 0, 0, 1 << 16, 1 << 16)
-    };
-    if code < 0 {
-        return Err(RecordingExportError::Encode(format!(
-            "BT.709 conversion setup: {}",
-            ffmpeg::Error::from(code)
-        )));
-    }
-    Ok(())
 }
 
 fn create_audio_states(
@@ -3627,22 +3540,105 @@ mod tests {
 
     #[cfg(target_os = "macos")]
     #[test]
+    fn native_builder_rejects_unsupported_transport_before_opening_a_file() {
+        use snow_media::PixelFormat;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("invalid.mp4");
+        let mut config = encoder_config(path.clone(), ExportFormat::Mp4);
+        config.execution_mode = ExportExecutionMode::HardwareOnly;
+        config.prefer_hardware_h264 = true;
+        let builder = StreamingEncoder::builder(config);
+        for format in [PixelFormat::Nv12, PixelFormat::P010, PixelFormat::Bgra8] {
+            let native = builder.clone().native_input(format);
+            assert!(
+                matches!(native.clone().offline_output().create(), Err(RecordingExportError::InvalidConfig(message)) if message.contains("offline"))
+            );
+            assert!(matches!(
+                native.recoverable().create(),
+                Err(RecordingExportError::InvalidConfig(_))
+            ));
+        }
+        for format in [PixelFormat::Bgra8, PixelFormat::P010, PixelFormat::Rgba8] {
+            assert!(matches!(
+                builder.clone().native_input(format).create(),
+                Err(RecordingExportError::InvalidConfig(_))
+            ));
+        }
+        assert_eq!(dir.path().read_dir().unwrap().count(), 0);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn srgb_software_fallback_only_accepts_compatible_pixel_hints() {
+        use ffmpeg::format::Pixel::{NV12, YUV420P, YUV422P, YUV444P};
+        let directory = tempfile::tempdir().unwrap();
+        for (hint, expected) in [(YUV422P, YUV420P), (YUV444P, YUV420P), (NV12, NV12)] {
+            let path = directory.path().join(format!("{hint:?}.mp4"));
+            let mut encoder = StreamingEncoder::builder(encoder_config(path, ExportFormat::Mp4))
+                .native_input(snow_media::PixelFormat::Nv12)
+                .cpu_input_format_hint(hint)
+                .software_only()
+                .create()
+                .unwrap();
+            assert_eq!(encoder.input_pixel_format(), expected);
+            encoder
+                .push_rgba_frame_at_pts(0, &[128; 16 * 16 * 4])
+                .unwrap();
+            assert_eq!(encoder.finish_at_pts(1).unwrap().encoded_frames, 1);
+        }
+        let mut config = encoder_config(directory.path().join("retry.mp4"), ExportFormat::Mp4);
+        config.execution_mode = ExportExecutionMode::HardwarePreferred;
+        config.prefer_hardware_h264 = true;
+        let mut builder = StreamingEncoder::builder(config)
+            .srgb_input()
+            .cpu_input_format_hint(YUV444P);
+        builder.force_hardware_failure = true;
+        let mut encoder = builder.create().unwrap();
+        assert_eq!(encoder.input_pixel_format(), YUV420P);
+        encoder
+            .push_rgba_frame_at_pts(0, &[128; 16 * 16 * 4])
+            .unwrap();
+        assert_eq!(encoder.finish_at_pts(1).unwrap().encoded_frames, 1);
+
+        let config = encoder_config(directory.path().join("regular.mp4"), ExportFormat::Mp4);
+        let encoder = StreamingEncoder::builder(config)
+            .cpu_input_format_hint(YUV444P)
+            .create()
+            .unwrap();
+        assert_eq!(encoder.input_pixel_format(), YUV444P);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
     fn software_policy_after_native_negotiation_accepts_cpu_frames() {
         let directory = tempfile::tempdir().unwrap();
-        let mut encoder = StreamingEncoder::builder(encoder_config(
-            directory.path().join("software.mp4"),
-            ExportFormat::Mp4,
-        ))
-        .native_input(snow_media::PixelFormat::Bgra8)
-        .software_only()
-        .create()
-        .unwrap();
+        let path = directory.path().join("software.mp4");
+        let mut encoder =
+            StreamingEncoder::builder(encoder_config(path.clone(), ExportFormat::Mp4))
+                .native_input(snow_media::PixelFormat::Nv12)
+                .software_only()
+                .create()
+                .unwrap();
+        for workers in [2, 0] {
+            encoder.configure_conversion_threads(workers).unwrap();
+            assert_eq!(encoder.report.conversion_backend, "owned_sws_scale_frame");
+            assert_eq!(
+                encoder.report.effective_conversion_threads,
+                Some(workers.max(1) as usize)
+            );
+        }
         encoder
             .push_rgba_frame_at_pts(0, &[128; 16 * 16 * 4])
             .unwrap();
         let report = encoder.finish_at_pts(1).unwrap();
         assert!(!report.used_hardware_video_encoder);
         assert_eq!(report.encoded_frames, 1);
+        let input = ffmpeg::format::input(&path).unwrap();
+        let stream = input.streams().best(ffmpeg::media::Type::Video).unwrap();
+        assert_eq!(
+            unsafe { (*stream.parameters().as_ptr()).color_trc },
+            ffmpeg::ffi::AVColorTransferCharacteristic::AVCOL_TRC_IEC61966_2_1
+        );
     }
     #[test]
     fn conversion_report_tracks_opened_worker_setting_and_restores_legacy_metadata() {
@@ -4627,45 +4623,68 @@ mod tests {
         encoder.finish().unwrap();
     }
 
+    fn assert_mp4_timeline(path: &Path, fps: i32, expected: &[i64], end: i64) {
+        let mut input = ffmpeg::format::input(&path).unwrap();
+        let stream = input.streams().best(ffmpeg::media::Type::Video).unwrap();
+        let index = stream.index();
+        let base = stream.time_base();
+        assert_eq!(stream.duration().rescale(base, (1, fps)), end);
+        let mut last_dts = None;
+        let mut timestamps = Vec::new();
+        for (_, packet) in input.packets().filter(|(s, _)| s.index() == index) {
+            let (pts, dts) = (packet.pts().unwrap(), packet.dts().unwrap());
+            assert!(dts <= pts && last_dts.is_none_or(|last| last < dts));
+            last_dts = Some(dts);
+            timestamps.push(pts.rescale(base, (1, fps)));
+        }
+        timestamps.sort_unstable();
+        assert_eq!(timestamps, expected);
+    }
+
     #[test]
     #[ignore = "requires an available native H.264 encoder"]
     fn offline_hardware_sparse_frames_preserve_timestamps_and_endpoint() {
         let directory = tempfile::tempdir().unwrap();
-        let path = directory.path().join("offline-hardware-sparse.mp4");
-        let mut config = encoder_config(path.clone(), ExportFormat::Mp4);
-        config.width = 640;
-        config.height = 360;
-        config.fps = 30;
-        config.prefer_hardware_h264 = true;
-        config.execution_mode = ExportExecutionMode::HardwarePreferred;
-        let mut encoder = StreamingEncoder::builder(config)
-            .offline_output()
-            .create()
-            .unwrap();
-        assert!(encoder.opened_video_encoder().1, "native encoder required");
-        for (index, pts) in [0, 7, 30, 45, 90].into_iter().enumerate() {
-            encoder
-                .push_rgba_frame_at_pts(
-                    pts,
-                    &[40 + index as u8 * 40, 80, 120, 255].repeat(640 * 360),
-                )
+        let timestamps = [0, 7, 30, 45, 90, 91, 92, 93];
+        for budgeted in [false, true] {
+            let path = directory
+                .path()
+                .join(format!("offline-hardware-{budgeted}.mp4"));
+            let mut config = encoder_config(path.clone(), ExportFormat::Mp4);
+            config.width = 640;
+            config.height = 360;
+            config.fps = 30;
+            config.prefer_hardware_h264 = true;
+            config.execution_mode = ExportExecutionMode::HardwareOnly;
+            let mut encoder = StreamingEncoder::builder(config)
+                .offline_output_with_preset(budgeted.then_some(VideoEncodingSpeed::Placebo))
+                .source_encoding(budgeted.then_some(SourceVideoEncoding {
+                    preferred_encoder: None,
+                    rate: RatePolicy::Compact {
+                        target_rate: Some(2_000_000),
+                    },
+                    srgb: false,
+                    display_matrix: None,
+                }))
+                .create()
                 .unwrap();
+            assert!(encoder.opened_video_encoder().1, "native encoder required");
+            for (index, &pts) in timestamps.iter().enumerate() {
+                encoder
+                    .push_rgba_frame_at_pts(
+                        pts as u64,
+                        &[40 + index as u8 * 20, 80, 120, 255].repeat(640 * 360),
+                    )
+                    .unwrap();
+            }
+            let report = encoder.finish_at_pts(120).unwrap();
+            assert_eq!(report.encoded_frames, timestamps.len() as u64);
+            assert_eq!(
+                decoded_video_frame_count(&path),
+                (timestamps.len(), 640, 360)
+            );
+            assert_mp4_timeline(&path, 30, &timestamps, 120);
         }
-        let report = encoder.finish_at_pts(120).unwrap();
-        assert_eq!(report.encoded_frames, 5);
-        assert_eq!(decoded_video_frame_count(&path), (5, 640, 360));
-        let mut input = ffmpeg::format::input(&path).unwrap();
-        let stream = input.streams().best(ffmpeg::media::Type::Video).unwrap();
-        let index = stream.index();
-        let time_base = stream.time_base();
-        assert_eq!(stream.duration().rescale(time_base, (1, 30)), 120);
-        let mut timestamps: Vec<_> = input
-            .packets()
-            .filter(|(stream, _)| stream.index() == index)
-            .map(|(_, packet)| packet.pts().unwrap().rescale(time_base, (1, 30)))
-            .collect();
-        timestamps.sort_unstable();
-        assert_eq!(timestamps, [0, 7, 30, 45, 90]);
     }
 
     #[test]
@@ -4878,6 +4897,68 @@ mod tests {
                 assert_eq!(encoder.admitted_frames, 0);
                 assert!(encoder.pending.is_none());
             }
+        }
+    }
+
+    #[test]
+    fn mp4_submits_the_entire_hold_to_the_codec_before_muxing() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("holds.mp4");
+        let mut encoder = StreamingEncoder::builder(encoder_config(path, ExportFormat::Mp4))
+            .offline_output()
+            .create()
+            .unwrap();
+        encoder.set_frame_reuse(VideoFrameReuse::Coalesce);
+        let pixels = [80; 16 * 16 * 4];
+        encoder.push_rgba_frame_at_pts(0, &pixels).unwrap();
+        encoder.push_rgba_frame_at_pts(45, &pixels).unwrap();
+        encoder
+            .push_rgba_frame_at_pts(90, &[100; 16 * 16 * 4])
+            .unwrap();
+        assert_eq!(encoder.encode_frame.packet().duration, 90);
+
+        // Inspect the native packet before VideoPacketDurations can restore its
+        // duration. The same FFmpeg flag controls Media Foundation sample lengths.
+        let codec = encoder.encoder.ffmpeg_mut().unwrap();
+        codec.send_eof().unwrap();
+        let mut packet = ffmpeg::Packet::empty();
+        codec.receive_packet(&mut packet).unwrap();
+        assert_eq!((packet.pts(), packet.duration()), (Some(0), 90));
+    }
+
+    #[test]
+    fn offline_mp4_does_not_force_the_source_picture_order_on_the_encoder() {
+        let directory = tempfile::tempdir().unwrap();
+        for preset in [None, Some(VideoEncodingSpeed::Medium)] {
+            let path = directory.path().join(format!("prepared-{preset:?}.mp4"));
+            let mut encoder =
+                StreamingEncoder::builder(encoder_config(path.clone(), ExportFormat::Mp4))
+                    .offline_output_with_preset(preset)
+                    .create()
+                    .unwrap();
+            let mut frame = ffmpeg::frame::Video::new(encoder.input_pixel_format(), 16, 16);
+            for plane in 0..frame.planes() {
+                frame.data_mut(plane).fill(128);
+            }
+            // A trim can begin on a B picture. These fields describe the old GOP.
+            use ffmpeg::picture::Type;
+            for (pts, kind) in [(0, Type::B), (1, Type::P), (300, Type::B), (301, Type::I)] {
+                frame.set_kind(kind);
+                if kind == Type::I {
+                    unsafe { (*frame.as_mut_ptr()).flags |= ffmpeg::ffi::AV_FRAME_FLAG_KEY };
+                }
+                encoder
+                    .push_prepared_video_frame_ref_at_pts(pts, &frame)
+                    .unwrap();
+                let retained = encoder.pending.as_ref().unwrap().gpu.as_ref().unwrap();
+                assert_eq!(retained.kind(), Type::None);
+                assert!(!retained.is_key());
+                assert_eq!(frame.kind(), kind);
+                assert_eq!(frame.is_key(), kind == Type::I);
+            }
+            encoder.finish_at_pts(330).unwrap();
+            assert_eq!(decoded_video_frame_count(&path).0, 4);
+            assert_mp4_timeline(&path, 10, &[0, 1, 300, 301], 330);
         }
     }
 
@@ -5358,10 +5439,31 @@ mod tests {
         for (pts, duration) in [(0, 3), (6, 6), (3, 3)] {
             let mut packet = ffmpeg::Packet::empty();
             packet.set_pts(Some(pts));
-            pending.apply(&mut packet, false);
+            assert!(pending.apply(&mut packet, false));
             assert_eq!(packet.duration(), duration);
+            assert!(!pending.apply(&mut packet, false), "duplicate PTS");
         }
         assert!(pending.is_empty());
+    }
+
+    #[test]
+    fn offline_mp4_rejects_missing_picture_before_publication() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("missing.mp4");
+        let mut encoder =
+            StreamingEncoder::builder(encoder_config(path.clone(), ExportFormat::Mp4))
+                .offline_output()
+                .create()
+                .unwrap();
+        encoder
+            .push_rgba_frame_at_pts(0, &[80; 16 * 16 * 4])
+            .unwrap();
+        encoder.pending_timed_durations.push_back((1, 1));
+        assert!(matches!(
+            encoder.finish_at_pts(2),
+            Err(RecordingExportError::Encode(_))
+        ));
+        assert!(!path.exists());
     }
 
     #[test]
@@ -5682,9 +5784,8 @@ mod tests {
     #[test]
     #[ignore = "requires a native HEVC hardware encoder; no screen capture or desktop required"]
     fn hevc_hardware_live_and_offline_sparse_round_trip() {
-        use ffmpeg::Rescale;
         for offline in [false, true] {
-            for frames in [1, 5] {
+            for timestamps in [&[0][..], &[0, 7, 14, 21, 28], &[0, 1, 2, 45, 46, 47]] {
                 let directory = tempfile::tempdir().unwrap();
                 let path = directory.path().join("hevc-hardware.mp4");
                 let mut config = encoder_config(path.clone(), ExportFormat::Mp4);
@@ -5697,7 +5798,7 @@ mod tests {
                 let builder = StreamingEncoder::builder(config);
                 #[cfg(target_os = "macos")]
                 let builder = builder
-                    .native_input(snow_media::PixelFormat::Bgra8)
+                    .native_input(snow_media::PixelFormat::Nv12)
                     .cpu_input();
                 let mut encoder = if offline {
                     builder.offline_output()
@@ -5707,10 +5808,10 @@ mod tests {
                 .create()
                 .unwrap();
                 assert!(encoder.opened_video_encoder().1);
-                for index in 0..frames {
+                for (index, &pts) in timestamps.iter().enumerate() {
                     encoder
                         .push_rgba_frame_at_pts(
-                            index * 7,
+                            pts as u64,
                             &[40 + index as u8 * 30, 80, 120, 255].repeat(640 * 360),
                         )
                         .unwrap();
@@ -5719,25 +5820,15 @@ mod tests {
                 assert!(report.used_hardware_video_encoder && !report.hardware_fallback);
                 assert_eq!(
                     decoded_video_frame_count(&path),
-                    (frames as usize, 640, 360)
+                    (timestamps.len(), 640, 360)
                 );
-                let mut media = ffmpeg::format::input(&path).unwrap();
+                assert_mp4_timeline(&path, 30, timestamps, 60);
+                let media = ffmpeg::format::input(&path).unwrap();
                 let stream = media.streams().best(ffmpeg::media::Type::Video).unwrap();
                 assert_eq!(stream.parameters().id(), ffmpeg::codec::Id::HEVC);
                 assert_eq!(
                     unsafe { (*stream.parameters().as_ptr()).codec_tag },
                     u32::from_le_bytes(*b"hvc1")
-                );
-                let base = stream.time_base();
-                assert_eq!(stream.duration().rescale(base, (1, 30)), 60);
-                let mut timestamps: Vec<_> = media
-                    .packets()
-                    .map(|(_, packet)| packet.pts().unwrap().rescale(base, (1, 30)))
-                    .collect();
-                timestamps.sort_unstable();
-                assert_eq!(
-                    timestamps,
-                    (0..frames).map(|i| (i * 7) as i64).collect::<Vec<_>>()
                 );
             }
         }
@@ -5776,9 +5867,7 @@ mod tests {
             None,
             #[cfg(windows)]
             None,
-            #[cfg(target_os = "macos")]
-            None,
-            false,
+            VideoInput::Rgba,
         )
         .unwrap();
         assert_eq!(encoder.opened_video_encoder(), ("libx264", false));

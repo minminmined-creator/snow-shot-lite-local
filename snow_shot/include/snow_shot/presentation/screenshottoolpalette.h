@@ -6,7 +6,7 @@
 #include "snow_shot/presentation/screenshotrecognitionmodel.h"
 #include "icon_core.h"
 #include "widgets/control_scale.h"
-#include "snow_draw_engine_qt/snow_canvas_style_edit.h"
+#include "snow_draw_qt/snow_canvas_style_edit.h"
 #include "snow_shot/presentation/screenshotdefaultstyles.h"
 #include "snow_shot/image/screenshotregiongeometry.h"
 #include "snow_shot/image/screenshotlayoutcompaction.h"
@@ -66,6 +66,7 @@ class ScreenshotToolPaletteColorPresets;
 
 class RecordingAudioGainPopover;
 class ScreenshotToolPaletteStyleControls;
+struct ScreenshotToolPaletteStyleFamilyHost;
 class ScreenshotToolbarMainPanel;
 class IconNumericValuePreviewButton;
 struct ScreenshotToolPaletteNumericSliderConfig;
@@ -263,11 +264,12 @@ class ScreenshotToolPalette final : public QWidget,
         bool preserveParentBackground = false;
         bool showDragHandle = false;
         bool showHistoryActions = false;
+        // The host confirms tool requests through setActiveTool() after dispatch.
+        bool hostSelectsTool = false;
         bool showMoveTool = false;
         bool enableMoveOptionsToolbar = false;
         MoveToolPresentation moveToolPresentation = MoveToolPresentation::EditSelection;
         bool showSelectTool = true;
-        bool showImageEditingStripTools = false;
         bool showShapeTool = true;
         bool showSpeechBubbleTool = true;
         bool showArrowTool = true;
@@ -463,7 +465,8 @@ class ScreenshotToolPalette final : public QWidget,
     [[nodiscard]] int recordingKeyboardSize() const;
     void setRecordingFollowMouseEnabled(bool enabled);
     [[nodiscard]] bool recordingFollowMouseEnabled() const;
-    void setRecordingFollowMouseOptions(bool smoothMovement, bool reduceJitter);
+    void setRecordingFollowMouseOptions(bool smoothMovement, bool reduceJitter,
+                                        bool optimizeFullScreen);
     [[nodiscard]] adqt::widgets::AdPopover* recordingFollowMousePopover() const;
     void setRecordingWebcamEnabled(bool enabled);
     [[nodiscard]] bool recordingWebcamEnabled() const;
@@ -702,6 +705,7 @@ class ScreenshotToolPalette final : public QWidget,
     void recordingFollowMouseEnabledChanged(bool enabled);
     void recordingFollowMouseSmoothMovementChanged(bool enabled);
     void recordingFollowMouseReduceJitterChanged(bool enabled);
+    void recordingFollowMouseOptimizeFullScreenChanged(bool enabled);
     void recordingWebcamEnabledChanged(bool enabled);
     void recordingWebcamSizeChanged(int size);
     void recordingWebcamShapeChanged(const QString& shape);
@@ -800,7 +804,7 @@ class ScreenshotToolPalette final : public QWidget,
     void releaseDrawingToolGroupPopover(adqt::widgets::AdButton* trigger);
     bool activateToolFromToolbar(Tool tool, bool toggleVisibleButton = true);
     void activateDefaultToolbarTool();
-    void activateDrawingTool(Tool tool);
+    void requestToolActivation(Tool tool);
     void selectDrawingToolGroupEntry(Tool tool);
     void selectDrawingItemGroupEntry(const QString& itemId);
     bool activateDrawingItem(const QString& itemId, bool toggleVisibleButton = true);
@@ -831,7 +835,6 @@ class ScreenshotToolPalette final : public QWidget,
     void refreshRecordingPostProcessingOptions();
     void refreshRecordingOptionRadio(adqt::widgets::AdRadio* radio, const QString& label);
     void refreshRecordingHighlightSwatch();
-    bool activateTableQrTool(Tool tool, bool toggleVisibleButton = true);
     void setTableQrEntryTool(Tool tool);
     void refreshTableQrTrigger();
     void selectDynamicEntryTool(Tool tool);
@@ -884,8 +887,9 @@ class ScreenshotToolPalette final : public QWidget,
                                 int baseContentHeight) const;
     void addMainToolbarSpacing(int baseSpacing);
     void addMainToolbarSeparator();
-    QSpacerItem* addStyleToolbarSpacing(QBoxLayout* layout, int baseSpacing);
-    QSpacerItem* insertStyleToolbarSpacing(QBoxLayout* layout, int index, int baseSpacing);
+    QSpacerItem* addStyleToolbarSpacing(QBoxLayout* layout, int baseSpacing,
+                                        QWidget* separator = nullptr);
+    QFrame* addStyleToolbarGroupSeparator(QBoxLayout* layout);
     void setStyleToolbarSpacingVisible(QSpacerItem* spacer, bool visible);
     QFrame* createStyleToolbarSeparator(QWidget* parent);
     void applyScaledToolbarMetrics();
@@ -900,6 +904,11 @@ class ScreenshotToolPalette final : public QWidget,
         QWidget* owner = nullptr;
         int baseSpacing = 0;
         bool visible = true;
+        QPointer<QWidget> separator{};
+
+        bool isVisible() const {
+            return visible && (!separator || !separator->isHidden());
+        }
     };
 
     struct StyleLayoutSegment {
@@ -919,6 +928,7 @@ class ScreenshotToolPalette final : public QWidget,
     struct FilterEditor {
         QWidget* controls = nullptr;
         adqt::widgets::AdSelect* typeSelect = nullptr;
+        adqt::widgets::AdSelect* fillRegionsSelect = nullptr;
         QLabel* intensityIcon = nullptr;
         adqt::widgets::AdSlider* intensitySlider = nullptr;
         Tool tool = Tool::RectangleFilter;
@@ -926,18 +936,12 @@ class ScreenshotToolPalette final : public QWidget,
 
     void updateFilterIntensityIcon(FilterEditor& editor);
 
-    struct FilterEditorConfig {
-        Tool tool = Tool::RectangleFilter;
-        QString controlsObjectName;
-        QString typeSelectObjectName;
-        QString intensityIconObjectName;
-        QString intensitySliderObjectName;
-        bool includeStrokeWidth = false;
-    };
-
-    FilterEditor createFilterEditor(const FilterEditorConfig& config);
+    FilterEditor& filterEditorForTool(Tool tool);
+    void createFilterEditor(Tool tool, const ScreenshotToolPaletteStyleFamilyHost& host);
     void refreshFilterEditorMetrics(FilterEditor& editor);
-    void refreshFilterEditorState(FilterEditor& editor, bool refreshWidth);
+    void refreshFilterIntensityMetrics(FilterEditor& editor);
+    void refreshFilterEditors();
+    void refreshFilterEditorState(FilterEditor& editor);
     SnowCanvasFilterStyle& filterStyleForEditor(const FilterEditor& editor);
 
     struct StyleModeOption {
@@ -1024,9 +1028,6 @@ class ScreenshotToolPalette final : public QWidget,
     QWidget* m_spotlightStyleControlsWidget = nullptr;
     QWidget* m_textStyleControlsWidget = nullptr;
     QWidget* m_sequenceNumberStyleControlsWidget = nullptr;
-    QWidget* m_filterStyleControlsWidget = nullptr;
-    QWidget* m_autoFilterStyleControlsWidget = nullptr;
-    QWidget* m_brushFilterStyleControlsWidget = nullptr;
     QWidget* m_eraserStyleControlsWidget = nullptr;
     QWidget* m_brushEraserStyleControlsWidget = nullptr;
     QWidget* m_watermarkStyleControlsWidget = nullptr;
@@ -1038,6 +1039,7 @@ class ScreenshotToolPalette final : public QWidget,
     QSpacerItem* m_shapeStyleGroupSeparatorTrailingSpacing = nullptr;
     adqt::widgets::AdButton* m_moveButton = nullptr;
     std::array<adqt::widgets::AdButton*, 4> m_imageEditingStripButtons{};
+    QString m_activeImageEditingStripId;
     adqt::widgets::AdButton* m_cursorButton = nullptr;
     adqt::widgets::AdButton* m_hideSelectionToolbarButton = nullptr;
     adqt::widgets::AdButton* m_recaptureButton = nullptr;
@@ -1161,9 +1163,11 @@ class ScreenshotToolPalette final : public QWidget,
     adqt::widgets::AdPopover* m_recordFollowMousePopover = nullptr;
     QPointer<adqt::widgets::AdCheckbox> m_recordFollowMouseSmoothMovementCheckbox;
     QPointer<adqt::widgets::AdCheckbox> m_recordFollowMouseReduceJitterCheckbox;
+    QPointer<adqt::widgets::AdCheckbox> m_recordFollowMouseOptimizeFullScreenCheckbox;
     bool m_recordingFollowMouseEnabled = false;
     bool m_recordingFollowMouseSmoothMovement = true;
     bool m_recordingFollowMouseReduceJitter = true;
+    bool m_recordingFollowMouseOptimizeFullScreen = true;
     adqt::widgets::AdButton* m_recordWebcamButton = nullptr;
     adqt::widgets::AdPopover* m_recordWebcamPopover = nullptr;
     QPointer<adqt::widgets::AdRadio> m_recordWebcamSquareRadio;
@@ -1370,7 +1374,6 @@ class ScreenshotToolPalette final : public QWidget,
     FilterEditor m_filterEditor;
     FilterEditor m_brushFilterEditor;
     FilterEditor m_autoFilterEditor;
-    QPointer<adqt::widgets::AdSelect> m_fillRegionsSelect;
     bool m_autoFilterAvailable = false;
     QPointer<QLabel> m_spotlightOpacityIcon;
     QPointer<adqt::widgets::AdSlider> m_spotlightOpacitySlider;

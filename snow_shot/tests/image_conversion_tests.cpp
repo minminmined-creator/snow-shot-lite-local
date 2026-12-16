@@ -761,17 +761,17 @@ void recognitionWindowActionsRetainCapturesDuringRetirement() {
         window->setFocus();
         QCoreApplication::processEvents();
         if (copy) {
-            QKeyEvent press(QEvent::KeyPress, Qt::Key_C, Qt::ControlModifier);
+            PhysicalKeyEvent press(QEvent::KeyPress, Qt::Key_C, Qt::ControlModifier);
             QApplication::sendEvent(window, &press);
             require(press.isAccepted() &&
                         QApplication::clipboard()->text() == QStringLiteral("action copy"),
                     "recognition Copy consumes input and publishes content before retirement");
         } else {
-            QKeyEvent press(QEvent::KeyPress, Qt::Key_Escape, Qt::NoModifier);
+            PhysicalKeyEvent press(QEvent::KeyPress, Qt::Key_Escape, Qt::NoModifier);
             QApplication::sendEvent(window, &press);
             require(press.isAccepted() && lifetime && !resumed,
                     "recognition Escape waits for the real release before cancellation");
-            QKeyEvent release(QEvent::KeyRelease, Qt::Key_Escape, Qt::NoModifier);
+            PhysicalKeyEvent release(QEvent::KeyRelease, Qt::Key_Escape, Qt::NoModifier);
             QApplication::sendEvent(window, &release);
             require(release.isAccepted(), "recognition Escape release consumes cancellation");
         }
@@ -820,7 +820,7 @@ void recognitionCopyStopsAfterClipboardRetirement() {
     const auto connection = QObject::connect(QApplication::clipboard(), &QClipboard::dataChanged,
                                              qApp, [&] { delete lifetime.data(); });
     const auto disconnect = qScopeGuard([&] { QObject::disconnect(connection); });
-    QKeyEvent press(QEvent::KeyPress, Qt::Key_C, Qt::ControlModifier);
+    PhysicalKeyEvent press(QEvent::KeyPress, Qt::Key_C, Qt::ControlModifier);
     QApplication::sendEvent(window, &press);
     require(lifetime.isNull() && press.isAccepted() && completionCalls == 0,
             "clipboard retirement stops Copy before invoking a stale completion action");
@@ -1709,15 +1709,18 @@ void conversionClipboardPreservesFormats() {
     require(copy.isAccepted() && captureCopies == 0,
             "HTML preview keyboard Copy stays local to recognition");
     requireSelectedHtml();
+    bool contextCopyTriggered = false;
     QTimer::singleShot(0, view, [&] {
         auto* menu = view->findChild<adqt::widgets::AdContextMenu*>(
             QStringLiteral("screenshotImageConversionContextMenu"));
         require(menu && !menu->actions().isEmpty(), "HTML preview exposes context Copy");
         menu->actions().first()->trigger();
+        contextCopyTriggered = true;
         menu->close();
     });
     QApplication::clipboard()->setText(QStringLiteral("context sentinel"));
     browser->customContextMenuRequested(browser->viewport()->rect().center());
+    until([&] { return contextCopyTriggered; }, "HTML context Copy action did not run");
     requireSelectedHtml();
     browser->selectAll();
     require(view->copyToClipboard() &&
@@ -2803,8 +2806,10 @@ void latexKeyboardHistoryRoutesToSession() {
     QContextMenuEvent context(QContextMenuEvent::Mouse, menuPosition,
                               editor->viewport()->mapToGlobal(menuPosition));
     QApplication::sendEvent(editor->viewport(), &context);
-    require(contextCopyTriggered && context.isAccepted() &&
-                QApplication::clipboard()->text() == selectedSource && copyCallbacks == 0,
+    // AdContextMenu::popupAt returns before the queued action runs.
+    until([&] { return contextCopyTriggered; }, "LaTeX context Copy action did not run");
+    require(context.isAccepted() && QApplication::clipboard()->text() == selectedSource &&
+                copyCallbacks == 0,
             "LaTeX context Copy preserves the selected source without finishing capture");
     window.activateWindow();
     editor->setFocus();

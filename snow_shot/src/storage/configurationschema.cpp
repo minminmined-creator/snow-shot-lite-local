@@ -1,4 +1,5 @@
 #include "snow_shot/globalmouseactivationkeys.h"
+#include "snow_shot/image/screenshotselectioneffect.h"
 #include "snow_shot/mouseoperations.h"
 #include "snow_shot/storage/configurationschema.h"
 #include "snow_shot/storage/exporttasks.h"
@@ -6,6 +7,7 @@
 #include "snow_shot/proxyconfiguration.h"
 #include "snow_shot/selectiontransitionanimation.h"
 #include "snow_shot/storage/floatingtoolbarsettings.h"
+#include "snow_shot/storage/imageeditingtoolbarsettings.h"
 #include "snow_shot/storage/radialmenusettings.h"
 #include "snow_shot/app/edition.h"
 #if SNOW_SHOT_ENABLE_API_CONFIGURATION
@@ -126,6 +128,7 @@ enum class SchemaDefaultFactory : quint8 {
     PicturesDirectory,
     DrawingToolbar,
     PinnedToolbar,
+    ImageEditingToolbar,
     ActionToolbar,
     RecordingToolbar,
     NextSelectionType,
@@ -467,6 +470,9 @@ constexpr SchemaString kFloatingToolbarDropBehaviors[] = {u"pin_to_screen", u"im
                                                           u"image_splitting", u"image_editing"};
 constexpr SchemaAllowedValues kFloatingToolbarDropBehaviorValues = {
     kFloatingToolbarDropBehaviors, std::size(kFloatingToolbarDropBehaviors)};
+constexpr SchemaString kRadialMenuButtonSizes[] = {u"small", u"medium", u"large"};
+constexpr SchemaAllowedValues kRadialMenuButtonSizeValues = {kRadialMenuButtonSizes,
+                                                             std::size(kRadialMenuButtonSizes)};
 constexpr int kConfigurationSchemaVersion = 13;
 constexpr ConfigurationIntegerRange kSchemaRange1{kConfigurationSchemaVersion,
                                                   kConfigurationSchemaVersion, 1};
@@ -523,6 +529,10 @@ constexpr SchemaString kSchemaStrings21[] = {u"Ctrl+F1"};
 constexpr SchemaString kSchemaStrings22[] = {u"F3"};
 constexpr SchemaString kSchemaStrings23[] = {u"Ctrl+F3"};
 constexpr SchemaString kSchemaStrings24[] = {u"all_windows", u"game_windows"};
+constexpr SchemaString kCursorScenarios[] = {u"normal_screenshot", u"current_monitor",
+                                             u"focused_window"};
+constexpr SchemaAllowedValues kCursorScenariosAllowed = {kCursorScenarios,
+                                                         std::size(kCursorScenarios)};
 constexpr SchemaString kDefaultShutterSoundTargets[] = {u"direct_capture"};
 constexpr SchemaString kShutterSoundTargets[] = {u"direct_capture", u"normal_screenshot"};
 constexpr SchemaAllowedValues kShutterSoundTargetsAllowed = {kShutterSoundTargets,
@@ -832,6 +842,8 @@ constexpr ConfigurationIntegerRange kSchemaRange18{0, 256, 1};
 constexpr SchemaString kSchemaStrings123[] = {u"shadow", u"border"};
 constexpr SchemaAllowedValues kSchemaAllowed54 = {kSchemaStrings123, std::size(kSchemaStrings123)};
 constexpr ConfigurationIntegerRange kSchemaRange19{0, 64, 1};
+constexpr ConfigurationIntegerRange kSelectionOffsetRange{-kScreenshotSelectionOffsetMax,
+                                                          kScreenshotSelectionOffsetMax, 1};
 constexpr SchemaString kSchemaStrings124[] = {u"free", u"1:1", u"3:2", u"4:3",
                                               u"16:9", u"2:3", u"3:4", u"9:16"};
 constexpr SchemaAllowedValues kSchemaAllowed55 = {kSchemaStrings124, std::size(kSchemaStrings124)};
@@ -922,6 +934,8 @@ constexpr SchemaEntryDescriptor kEntryDescriptors[] = {
      ConfigurationValueKind::Structured},
     {u"radial_menu/layout", factoryDefault(SchemaDefaultFactory::RadialMenu),
      ConfigurationValueKind::Structured},
+    {u"radial_menu/button_size", stringDefault(u"medium"), ConfigurationValueKind::String, nullptr,
+     &kRadialMenuButtonSizeValues},
 #if SNOW_SHOT_ENABLE_API_CONFIGURATION
     {u"api_configuration/text_translation", emptyArrayDefault(),
      ConfigurationValueKind::Structured},
@@ -1233,6 +1247,8 @@ constexpr SchemaEntryDescriptor kEntryDescriptors[] = {
      ConfigurationValueKind::Boolean},
     {u"screen_recording/follow_mouse_reduce_jitter", booleanDefault(true),
      ConfigurationValueKind::Boolean},
+    {u"screen_recording/follow_mouse_optimize_full_screen", booleanDefault(true),
+     ConfigurationValueKind::Boolean},
     {u"screen_recording/enable_webcam", booleanDefault(false), ConfigurationValueKind::Boolean},
     {u"screen_recording/webcam_orientation", integerDefault(0), ConfigurationValueKind::Integer,
      &kSchemaRange8},
@@ -1504,6 +1520,10 @@ constexpr SchemaEntryDescriptor kEntryDescriptors[] = {
      ConfigurationValueKind::StringList, nullptr, nullptr, 2},
     {u"pin_to_screen_shortcuts/image_compression", emptyArrayDefault(),
      ConfigurationValueKind::StringList, nullptr, nullptr, 2},
+    {u"pin_to_screen_shortcuts/apply_crop", emptyArrayDefault(), ConfigurationValueKind::StringList,
+     nullptr, nullptr, 2},
+    {u"pin_to_screen_shortcuts/cancel_crop", emptyArrayDefault(),
+     ConfigurationValueKind::StringList, nullptr, nullptr, 2},
     {u"pin_to_screen_shortcuts/show_all_windows", emptyArrayDefault(),
      ConfigurationValueKind::StringList, nullptr, nullptr, 2},
     {u"pin_to_screen_shortcuts/hide_other_windows", emptyArrayDefault(),
@@ -1600,6 +1620,8 @@ constexpr SchemaEntryDescriptor kEntryDescriptors[] = {
      nullptr, &kSchemaAllowed37},
     {u"screenshot_toolbar/layout", factoryDefault(SchemaDefaultFactory::DrawingToolbar),
      ConfigurationValueKind::Structured},
+    {u"image_editing/action_tools_layout",
+     factoryDefault(SchemaDefaultFactory::ImageEditingToolbar), ConfigurationValueKind::Structured},
     {u"pin_to_screen/action_tools_layout", factoryDefault(SchemaDefaultFactory::PinnedToolbar),
      ConfigurationValueKind::Structured},
     {u"screenshot_toolbar/action_tools_layout", factoryDefault(SchemaDefaultFactory::ActionToolbar),
@@ -1754,13 +1776,22 @@ constexpr SchemaEntryDescriptor kEntryDescriptors[] = {
      &kSchemaRange19},
     {u"screenshot_selection/shadow_color", stringDefault(u"#333333FF"),
      ConfigurationValueKind::String},
+    {u"screenshot_selection/shadow_offset_x", integerDefault(0), ConfigurationValueKind::Integer,
+     &kSelectionOffsetRange},
+    {u"screenshot_selection/shadow_offset_y", integerDefault(0), ConfigurationValueKind::Integer,
+     &kSelectionOffsetRange},
+    {u"screenshot_selection/border_offset_x", integerDefault(0), ConfigurationValueKind::Integer,
+     &kSelectionOffsetRange},
+    {u"screenshot_selection/border_offset_y", integerDefault(0), ConfigurationValueKind::Integer,
+     &kSelectionOffsetRange},
     {u"screenshot_selection/aspect_ratio", stringDefault(u"free"), ConfigurationValueKind::String,
      nullptr, &kSchemaAllowed55},
     {u"screenshot_selection/lock_aspect_ratio", booleanDefault(false),
      ConfigurationValueKind::Boolean},
     {u"screenshot/scrolling_auto_scroll_interval_ms", integerDefault(200),
      ConfigurationValueKind::Integer, &kSchemaRange20},
-    {u"screenshot/capture_cursor", booleanDefault(false), ConfigurationValueKind::Boolean},
+    {u"screenshot/capture_cursor", emptyArrayDefault(), ConfigurationValueKind::StringList, nullptr,
+     &kCursorScenariosAllowed},
     {u"screenshot/capture_ui_in_scrolling_screenshot", booleanDefault(true),
      ConfigurationValueKind::Boolean},
     {u"screenshot/shutter_sound_notification", stringsDefault(kDefaultShutterSoundTargets),
@@ -1888,6 +1919,11 @@ QJsonValue materializeFactory(SchemaDefaultFactory factory) {
         return defaultOutputDirectory(QStandardPaths::PicturesLocation);
     case SchemaDefaultFactory::DrawingToolbar:
         return defaultToolbarLayout(defaultDrawingToolbarPositions());
+    case SchemaDefaultFactory::ImageEditingToolbar: {
+        const auto layout = defaultImageEditingToolbarLayout();
+        return QJsonObject{{QStringLiteral("positions"), jsonArray(layout.positions)},
+                           {QStringLiteral("hidden"), jsonArray(layout.hidden)}};
+    }
     case SchemaDefaultFactory::PinnedToolbar:
         return defaultToolbarLayout(defaultPinnedActionToolbarPositions(), true);
     case SchemaDefaultFactory::ActionToolbar:
@@ -2907,6 +2943,11 @@ ConfigurationNormalization ConfigurationSchema::normalize(const QString& key,
     if (schemaEntry == nullptr) {
         return {};
     }
+    // Archives and synced values also pass through normalization, without a file migration.
+    if (key == u"screenshot/capture_cursor" && value.isBool()) {
+        return {value.toBool() ? QJsonArray{QStringLiteral("normal_screenshot")} : QJsonArray{},
+                true, true};
+    }
     if (const auto* action = mouse::forKey(key)) {
         const auto binding = mouse::decode(value);
         if (!binding || !mouse::allowed(*action, *binding))
@@ -3040,6 +3081,11 @@ ConfigurationNormalization ConfigurationSchema::normalize(const QString& key,
     if (key == QStringLiteral("screenshot_toolbar/layout")) {
         return normalizeToolbarLayout(value, kDrawingToolbarItemIds,
                                       defaultDrawingToolbarPositions());
+    }
+    if (key == QStringLiteral("image_editing/action_tools_layout")) {
+        const auto layout = defaultImageEditingToolbarLayout();
+        return normalizeToolbarLayout(value, imageEditingToolbarItemIds(), layout.positions, false,
+                                      layout.hidden, false);
     }
     if (key == QStringLiteral("pin_to_screen/action_tools_layout")) {
         return normalizeToolbarLayout(value, kPinnedActionToolbarItemIds,

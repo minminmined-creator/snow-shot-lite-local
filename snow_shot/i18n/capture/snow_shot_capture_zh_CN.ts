@@ -345,6 +345,14 @@
             <translation>边框</translation>
         </message>
         <message>
+            <source>Border X-axis offset</source>
+            <translation>边框 X 轴偏移</translation>
+        </message>
+        <message>
+            <source>Border Y-axis offset</source>
+            <translation>边框 Y 轴偏移</translation>
+        </message>
+        <message>
             <source>Border color</source>
             <translation>边框颜色</translation>
         </message>
@@ -419,6 +427,14 @@
         <message>
             <source>Shadow</source>
             <translation>阴影</translation>
+        </message>
+        <message>
+            <source>Shadow X-axis offset</source>
+            <translation>阴影 X 轴偏移</translation>
+        </message>
+        <message>
+            <source>Shadow Y-axis offset</source>
+            <translation>阴影 Y 轴偏移</translation>
         </message>
         <message>
             <source>Shadow color</source>
@@ -582,8 +598,16 @@
             <translation>删除选中元素</translation>
         </message>
         <message>
+            <source>Draw from center</source>
+            <translation>从中心绘制</translation>
+        </message>
+        <message>
             <source>Draw straight line</source>
             <translation>绘制直线</translation>
+        </message>
+        <message>
+            <source>Duplicate latest region</source>
+            <translation>复制最近添加的区域</translation>
         </message>
         <message>
             <source>Endpoint snapping</source>
@@ -608,10 +632,6 @@
         <message>
             <source>Scale from center</source>
             <translation>从中心缩放</translation>
-        </message>
-        <message>
-            <source>Selection aspect ratio snap</source>
-            <translation>选区宽高比吸附</translation>
         </message>
         <message>
             <source>Switch color format</source>

@@ -26,8 +26,8 @@
 #endif
 #include "screenrecordingperfinstrumentation.h"
 
-#include "snow_draw_engine_qt/snow_canvas_runtime.h"
-#include "snow_draw_engine_qt/snow_canvas_widget.h"
+#include "snow_draw_qt/snow_canvas_runtime.h"
+#include "snow_draw_qt/snow_canvas_widget.h"
 #include "snow_shot/presentation/crosshaircursor.h"
 
 #include <QEvent>
@@ -245,6 +245,25 @@ void ScreenRecordingAreaWindow::setFollowCaptureActive(bool active, InputActivat
     m_captureScreen.clear();
     m_captureViewport = active ? QRectF(m_recordingRegion) : QRectF();
     if (active) {
+#ifdef Q_OS_MACOS
+        auto* screen = QGuiApplication::screenAt(m_recordingRegion.center());
+        const QRect bounds = screen ? screen->geometry() : QRect();
+        const qreal scale = 1.0;
+#else
+        auto* screen = ScreenshotGeometryMapper::screenForPhysicalRect(m_recordingRegion);
+        const QRect bounds =
+            screen ? ScreenshotGeometryMapper::physicalRectForScreen(*screen) : QRect();
+        const qreal scale = screen ? screen->devicePixelRatio() : 1.0;
+#endif
+        if (bounds.isValid()) {
+            snow_shot::presentation::recording::ScreenRecordingFollowGuideMotion guide(
+                m_captureViewport.topLeft(), false);
+            guide.setCrop(m_captureViewport, bounds, scale);
+            if (guide.viewport().isValid()) {
+                m_captureViewport = guide.viewport();
+                m_captureScreen = screen;
+            }
+        }
         m_canvas->hide();
         layoutCaptureViewport();
     } else {
@@ -574,7 +593,7 @@ void ScreenRecordingAreaWindow::layoutRegionDragHandle() {
                              .intersected(rect());
     const bool editable =
         regionEditingEnabled() && isVisible() && m_recordingRegion.isValid() && !bounds.isEmpty();
-    if (m_trimming || !editable) {
+    if (!editable) {
         if (m_regionDragHandle)
             m_regionDragHandle->hide();
         m_regionInputRouter.reset();
@@ -605,6 +624,11 @@ void ScreenRecordingAreaWindow::layoutRegionDragHandle() {
     m_regionDragHandle->raise();
     // Webcam controls take priority where the two controls overlap in a small region.
     layoutWebcamControl();
+    // Trim previews already accept input across the whole window.
+    if (m_trimming) {
+        m_regionInputRouter.reset();
+        return;
+    }
     if (!m_regionInputRouter) {
         m_regionInputRouter = std::make_unique<RecordingRegionInputRouter>(
             [this](const QPoint& point) { updateNativeMouseRouting(point); });

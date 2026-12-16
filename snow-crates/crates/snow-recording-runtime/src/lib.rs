@@ -11,7 +11,10 @@ mod capture_failure;
 mod capture_policy;
 mod capture_queue;
 mod capture_viewport;
+mod recording_canvas;
 pub use capture_viewport::{CaptureViewport, FollowSnapshot};
+#[cfg(windows)]
+mod gpu;
 #[cfg(any(windows, test))]
 mod gpu_startup;
 pub(crate) mod keyboard_hook;

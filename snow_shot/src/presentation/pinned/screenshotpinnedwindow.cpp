@@ -7,7 +7,7 @@
 #include "snow_shot/presentation/collagedocument.h"
 #include "snow_shot/presentation/screenshotmessageservice.h"
 #include "snow_shot/presentation/components/windowconfirmation.h"
-#include "snow_draw_engine_qt/snow_canvas_image.h"
+#include "snow_draw_qt/snow_canvas_image.h"
 #include "snow_shot/diagnostics/diagnostics.h"
 #include "snow_shot/presentation/screenshotcontentdrop.h"
 #include "snow_shot/shortcuts/shortcutbinding.h"
@@ -19,6 +19,7 @@
 #include "snow_shot/presentation/canvasstatusreadout.h"
 #include "snow_shot/presentation/screenshotpinnedwindow.h"
 #include "screenshotpinnedaccessibility.h"
+#include "screenshotpinnedcropgeometry.h"
 #include "snow_shot/presentation/screenshotquicktextannotationtoolbar.h"
 #include "screenshotpinnedexportgeometry.h"
 #include "snow_shot/presentation/livewindowsource.h"
@@ -58,7 +59,6 @@
 #include <QPainterPath>
 #include "screenshotpinnedresizegeometry.h"
 #include "screenshotclipboardplacementgeometry.h"
-#include "snow_shot/presentation/screenshotselectionpin.h"
 #include "pinnedwindowplatform.h"
 #include "screenshotpintoperfinstrumentation.h"
 #include "snow_shot/platform/physicalcursor.h"
@@ -95,7 +95,7 @@
 #include "snow_shot/presentation/screenshotanimationplayback.h"
 #include "snow_shot/storage/settingsadapters.h"
 
-#include "snow_draw_engine_qt/snow_canvas_widget.h"
+#include "snow_draw_qt/snow_canvas_widget.h"
 
 #include "antd_icons.h"
 #include "theme/theme_manager.h"
@@ -165,6 +165,13 @@
 #include <limits>
 
 namespace {
+QRectF contentViewport(const QRect& nativeContent, qreal scale) {
+    if (!nativeContent.isValid())
+        return {};
+    const qreal inset = snow_shot::presentation::pinnedShadowMargin() / scale;
+    return QRectF(QPointF(inset, inset), QSizeF(nativeContent.size()) / scale);
+}
+
 snow_shot::storage::PinnedWindowPlacement
 decorationPlacement(snow_shot::storage::PinnedWindowPlacement placement, QScreen* fallback,
                     bool outward) {
@@ -336,15 +343,6 @@ QColor pinnedTransparentInputFill(int opacityPercent) {
     Q_UNUSED(opacityPercent);
     return QColor(0, 0, 0, 1);
 #endif
-}
-
-bool styleHasTransparentShape(const ScreenshotResultStyle& style, const QSize& contentSize) {
-    if (!style.region) {
-        return false;
-    }
-    const auto& region = *style.region;
-    return region.custom() || region.rectCount() != 1 ||
-           region.boundingRect() != QRect(QPoint(), contentSize);
 }
 
 constexpr auto kTranslationSourceProperty = "screenshotPinnedTranslationSource";
@@ -964,28 +962,28 @@ struct ScreenshotPinnedWindow::PinnedRenderCache final {
 };
 
 ScreenshotPinnedWindow::ScreenshotPinnedWindow(QWidget* parent)
-    : QWidget(parent), m_platform(pinned_platform::createPinnedWindowPlatform(this)),
+    : QWidget(parent), m_surface(this, pinned_platform::PinnedSurface::Role::Image),
       m_clipboard(std::make_unique<NativePinnedClipboard>()),
       m_runtime(
           SnowCanvasRuntimeConfig{snow_shot::presentation::screenshotCanvasToolStyleDefaults()}),
       m_shortcutManager(std::make_unique<snow_shot::presentation::WindowShortcutManager>()),
-      m_physicalCursor(std::make_unique<snow_shot::platform::PhysicalCursor>()), m_exportArtifact(),
-      m_nativeGeometryController(std::make_unique<ScreenshotPinnedNativeGeometryController>()) {
+      m_physicalCursor(std::make_unique<snow_shot::platform::PhysicalCursor>()),
+      m_exportArtifact() {
 #ifdef Q_OS_MACOS
     snow_shot::mouse::initializeNativeButtonInput();
 #endif
     m_accessibility = std::make_unique<ScreenshotPinnedAccessibility>(*this);
     snow_shot::presentation::installWindowCloseShortcut(this, [this] { requestUserClose(); });
-    m_platform->setResizeInteractionState(&m_systemSizingActive);
-    m_platform->stackingChanged = [this] {
+    m_surface.platform()->setResizeInteractionState(&m_systemSizingActive);
+    m_surface.platform()->stackingChanged = [this] {
         if (m_stackingCoordinator)
             m_stackingCoordinator->nativeOrderChanged(this);
     };
-    m_platform->stackingActivated = [this] {
+    m_surface.platform()->stackingActivated = [this] {
         if (m_stackingCoordinator)
             m_stackingCoordinator->promote(this);
     };
-    m_platform->environmentChanged = [this](bool layoutChanged) {
+    m_surface.platform()->environmentChanged = [this](bool layoutChanged) {
         reconcilePlatformEnvironment(layoutChanged);
     };
     livePinnedWindows().push_back(QPointer<ScreenshotPinnedWindow>(this));
@@ -1045,7 +1043,7 @@ ScreenshotPinnedWindow::ScreenshotPinnedWindow(QWidget* parent)
         this, ScreenshotPinnedHideToTopController::Hooks{
                   [this] { return authoritativeContentNativeGeometry(); },
                   [this] {
-                      const QRect frame = m_platform->frameGeometry();
+                      const QRect frame = m_surface.platform()->frameGeometry();
                       return frame.isValid() ? snow_shot::presentation::pinnedContentRect(frame)
                                              : currentContentNativeGeometry();
                   },
@@ -1065,9 +1063,9 @@ ScreenshotPinnedWindow::ScreenshotPinnedWindow(QWidget* parent)
                       return index;
                   },
                   [this] {
-                      if (m_platform->usesControlledInteraction())
+                      if (m_surface.platform()->usesControlledInteraction())
                           return;
-                      static_cast<void>(m_platform->activate());
+                      static_cast<void>(m_surface.platform()->activate());
                       activateWindow();
                       if (m_canvas != nullptr) {
                           m_canvas->setFocus(Qt::OtherFocusReason);
@@ -1085,9 +1083,9 @@ ScreenshotPinnedWindow::ScreenshotPinnedWindow(QWidget* parent)
                       schedulePersistence();
                   },
                   [this]() -> std::optional<QPoint> {
-                      if (!m_platform->usesControlledInteraction())
+                      if (!m_surface.platform()->usesControlledInteraction())
                           return physicalCursorPosition();
-                      const auto pointer = m_platform->pointerPosition();
+                      const auto pointer = m_surface.platform()->pointerPosition();
                       if (!pointer || !screen())
                           return std::nullopt;
                       return screen()->geometry().topLeft() +
@@ -1435,6 +1433,8 @@ void ScreenshotPinnedWindow::registerWindowShortcuts() {
         {"split_image", MenuCommand::SplitImage},
         {"image_editing", MenuCommand::ImageEditing},
         {"image_compression", MenuCommand::ImageCompression},
+        {"apply_crop", MenuCommand::ApplyCrop},
+        {"cancel_crop", MenuCommand::CancelCrop},
         {"show_all_windows", MenuCommand::ShowAllWindows},
         {"hide_other_windows", MenuCommand::HideOtherWindows},
         {"close_other_windows", MenuCommand::CloseOtherWindows},
@@ -1501,33 +1501,13 @@ void ScreenshotPinnedWindow::registerWindowShortcuts() {
         binding.id = QStringLiteral("pinned.") + actionId;
         binding.priority = ShortcutManager::StandardPriority::ScreenshotShortcut;
         binding.canActivate = [this, localCommandsAllowed](const auto& context) {
-            if (!m_windowDragActive && !m_ocrMode && windowDragEligible()) {
-                return localCommandsAllowed(context);
-            }
             const bool canvasColorSampling =
                 m_editController != nullptr && m_editController->canvasColorSamplingActive();
-            return m_physicalCursor != nullptr && m_physicalCursor->isSupported() &&
-                   cursorMovementEnabled() &&
+            return cursorMovementEnabled() &&
                    (m_windowDragActive || canvasColorSampling || localCommandsAllowed(context));
         };
         binding.canActivateOutsideScope = [this](const auto&) {
             return m_editController != nullptr && m_editController->canvasColorSamplingActive();
-        };
-        binding.activate = [this, cursorActivate = std::move(binding.activate),
-                            delta = movement.delta](const auto& context) {
-            if (!m_windowDragActive && !m_ocrMode && windowDragEligible()) {
-                if (m_lockedMode) {
-                    showLockedReadout();
-                    return true;
-                }
-                if (!applyWindowGeometry(authoritativeNativeGeometry().translated(delta),
-                                         GeometryMutation::Move)) {
-                    return false;
-                }
-                schedulePersistence();
-                return true;
-            }
-            return cursorActivate(context);
         };
         m_pinnedShortcutBindings.insert(actionId,
                                         m_shortcutManager->addBinding(this, std::move(binding)));
@@ -1600,6 +1580,8 @@ void ScreenshotPinnedWindow::reloadPinnedWindowShortcuts() {
         {"split_image", "screenshotPinnedSplitImageAction"},
         {"image_editing", "screenshotPinnedImageEditingAction"},
         {"image_compression", "screenshotPinnedImageCompressionAction"},
+        {"apply_crop", "screenshotPinnedApplyCropAction"},
+        {"cancel_crop", "screenshotPinnedCancelCropAction"},
         {"show_all_windows", "screenshotPinnedShowAllWindowsAction"},
         {"hide_other_windows", "screenshotPinnedHideOtherWindowsAction"},
         {"close_other_windows", "screenshotPinnedCloseOtherWindowsAction",
@@ -1643,9 +1625,12 @@ void ScreenshotPinnedWindow::reloadPinnedWindowShortcuts() {
     };
     for (const auto& action : actions) {
         const QString actionId = QString::fromLatin1(action.id);
+        // A live pin can gain or lose a crop without reloading shortcuts. Check it on activation.
+        const bool cropCommand = actionId == u"apply_crop" || actionId == u"cancel_crop";
         const snow_shot::shortcuts::ShortcutBindingList shortcuts =
-            liveCommandAllowed(actionId) ? settings.shortcuts(actionId)
-                                         : snow_shot::shortcuts::ShortcutBindingList{};
+            cropCommand || liveCommandAllowed(actionId)
+                ? settings.shortcuts(actionId)
+                : snow_shot::shortcuts::ShortcutBindingList{};
         const auto combinations = ShortcutManager::keyCombinationsFromBindings(shortcuts);
         if (actionId.startsWith(QStringLiteral("move_cursor_"))) {
             movementCombinations.append(combinations);
@@ -1674,7 +1659,7 @@ void ScreenshotPinnedWindow::reloadPinnedWindowShortcuts() {
     static_cast<void>(
         m_shortcutManager->setShortcuts(m_pinnedShortcutBindings.value(copyRecognitionId),
                                         settings.screenshotShortcuts(copyRecognitionId)));
-    m_platform->setMoveKeyCombinations(movementCombinations);
+    m_surface.platform()->setMoveKeyCombinations(movementCombinations);
     refreshMenuShortcutDisplays();
     emit menuShortcutDisplaysChanged();
 }
@@ -1712,14 +1697,14 @@ bool ScreenshotPinnedWindow::prewarm(QScreen* screen) {
     }
     const WId nativeWindowId = winId();
     Q_UNUSED(nativeWindowId);
-    return m_platform->attach();
+    return m_surface.platform()->attach();
 }
 
 ScreenshotPinnedWindow::~ScreenshotPinnedWindow() {
     if (m_stackingCoordinator)
         m_stackingCoordinator->retiring(this);
-    m_platform->stackingChanged = {};
-    m_platform->stackingActivated = {};
+    m_surface.platform()->stackingChanged = {};
+    m_surface.platform()->stackingActivated = {};
     stopLiveSource();
     m_destroying = true;
     if (auto cancel = std::exchange(m_cancelNativeImageRequest, {}))
@@ -1733,7 +1718,7 @@ ScreenshotPinnedWindow::~ScreenshotPinnedWindow() {
     if (m_selectionController)
         m_selectionController->unregisterWindow(this);
     m_pointerPresence->setActive(false);
-    m_platform->environmentChanged = {};
+    m_surface.platform()->environmentChanged = {};
     endControlledInteraction(true);
     shutdownClickThrough();
     if (m_groupManager != nullptr) {
@@ -1844,7 +1829,7 @@ void ScreenshotPinnedWindow::schedulePersistence() {
         return;
     }
     if (m_selectionGeometryActive) {
-        if (!m_platformApplying)
+        if (!m_surface.isApplying())
             m_selectionPersistenceDirty = true;
         return;
     }
@@ -2001,7 +1986,7 @@ snow_shot::storage::PinnedWindowRecord ScreenshotPinnedWindow::persistenceRecord
     record.firstCreationTextDpi = m_firstCreationTextDpi;
     record.canvasSourceRect = m_canvasSourceRect;
     record.contentCanvasRect = m_backgroundCanvasRect;
-    record.surfaceCanvasRect = m_resultSurfaceCanvasRect;
+    record.surfaceCanvasRect = m_backgroundCanvasRect;
     record.initialWindowSize = m_initialWindowSize;
     record.exactInitialWindowSize = m_exactInitialWindowSize;
     record.nativeGeometry =
@@ -2017,11 +2002,11 @@ snow_shot::storage::PinnedWindowRecord ScreenshotPinnedWindow::persistenceRecord
         record.screenWindowGeometry = snow_shot::presentation::pinnedScreenGeometry(*current);
         record.screenDpi = current->devicePixelRatio();
         record.placement =
-            (!m_platform->usesControlledInteraction() || hideToTopActive() || m_geometryAnimating ||
-             m_attentionOrigin.isValid())
+            (!m_surface.platform()->usesControlledInteraction() || hideToTopActive() ||
+             m_geometryAnimating || m_attentionOrigin.isValid())
                 ? pinned_platform::pinnedPlacement(record.nativeGeometry, *current)
                 : decorationPlacement(
-                      m_platform->placement().value_or(
+                      m_surface.platform()->placement().value_or(
                           pinned_platform::pinnedPlacement(intendedNativeGeometry(), *current)),
                       current, false);
         record.preThumbnailPlacement =
@@ -2050,7 +2035,6 @@ snow_shot::storage::PinnedWindowRecord ScreenshotPinnedWindow::persistenceRecord
     record.transparentLayerMode = m_transparentLayerMode;
     record.preThumbnailNativeGeometry =
         snow_shot::presentation::pinnedContentRect(m_preThumbnailNativeGeometry);
-    record.resultStyle = encodeScreenshotResultStyle(m_resultStyle);
     record.borderAppearance = m_borderAppearance;
     record.canvasSession = m_runtime.serializeDocumentSession();
     record.textAnnotations = m_textAnnotations.serialize();
@@ -2145,9 +2129,6 @@ void ScreenshotPinnedWindow::restorePersistentState(const Config& config) {
     m_checkerboardEnabled = config.checkerboardEnabled;
     m_transparentLayerMode =
         config.restorePersistentState ? config.persistedTransparentLayerMode : std::nullopt;
-    if (!m_checkerboardEnabled && styleHasTransparentShape(m_resultStyle, m_originalPixelSize)) {
-        m_checkerboardEnabled = true;
-    }
     if (!m_checkerboardEnabled && !m_originalImage.isNull()) {
         m_checkerboardEnabled = m_originalImage.hasAlphaChannel();
     }
@@ -2172,7 +2153,7 @@ void ScreenshotPinnedWindow::restorePersistentState(const Config& config) {
     // Applied before the native window exists: the cleared hint then shapes
     // the window flags the platform window is created with.
     m_alwaysOnTop = config.persistedAlwaysOnTop;
-    applyStaysOnTopFlag(this, m_alwaysOnTop, m_platform.get());
+    applyStaysOnTopFlag(this, m_alwaysOnTop, m_surface.platform());
     m_showBorder = config.persistedShowBorder;
     m_showShadow = config.persistedShowShadow;
     // The scale value is not restored state: it derives from the restored
@@ -2239,7 +2220,12 @@ bool ScreenshotPinnedWindow::event(QEvent* event) {
     if (pointerPresenceChanged && !(event->type() == QEvent::Leave && m_nonClientPointerInside))
         setControlsPointerInside(event->type() != QEvent::Leave &&
                                  event->type() != QEvent::DragLeave);
-    if (m_platform && m_platform->usesControlledInteraction() && m_presented && !m_closing) {
+    // Qt can send a child leave against the old frame after a move. Only the
+    // top-level leave means the pointer has left the pin.
+    if (event && event->type() == QEvent::Leave && !m_windowDragActive && !m_systemSizingActive)
+        clearWindowDragCursor();
+    if (m_surface.platform() && m_surface.platform()->usesControlledInteraction() && m_presented &&
+        !m_closing) {
         if (handlePinnedGesture(this, event))
             return true;
     }
@@ -2278,15 +2264,15 @@ bool ScreenshotPinnedWindow::event(QEvent* event) {
          assignedScreenMayHaveChanged);
     const bool handled = QWidget::event(event);
     if (event && event->type() == QEvent::UpdateRequest && !m_closing)
-        m_platform->updateTransparentPixelInput();
+        m_surface.platform()->updateTransparentPixelInput();
     if (event && (event->type() == QEvent::Show || event->type() == QEvent::Hide ||
                   event->type() == QEvent::WindowStateChange || assignedScreenMayHaveChanged))
         updateAnimationSuspension();
-    if (event && event->type() == QEvent::WindowStateChange && !m_platform->isMinimized())
+    if (event && event->type() == QEvent::WindowStateChange && !m_surface.platform()->isMinimized())
         updateCanvasViewport();
 #if defined(Q_OS_WIN) || defined(_WIN32)
-    if (event != nullptr && event->type() == QEvent::WinIdChange && m_platform != nullptr &&
-        !m_platform->usesControlledInteraction()) {
+    if (event != nullptr && event->type() == QEvent::WinIdChange &&
+        m_surface.platform() != nullptr && !m_surface.platform()->usesControlledInteraction()) {
         if (QWindow* handle = windowHandle()) {
             handle->installEventFilter(this);
         }
@@ -2298,16 +2284,16 @@ bool ScreenshotPinnedWindow::event(QEvent* event) {
     if (windowActivationChanged) {
         applyRuntimeBorderColor();
     }
-    if (scaleMayHaveChanged && !m_platform->usesControlledInteraction()) {
+    if (scaleMayHaveChanged && !m_surface.platform()->usesControlledInteraction()) {
         m_preserveScaleForSettledGeometry = false;
         scheduleNativeScaleAdoption();
         updateBorderOutline();
         updateControlsVisibility();
     }
     if (nativeGeometryMayHaveSettled) {
-        if (m_nativeGeometryController != nullptr &&
-            m_nativeGeometryController->hasInteractiveTransaction() && !m_windowDragActive &&
-            !m_interactionPlacement && m_platform->systemInteractionReleased()) {
+        if (m_surface.geometry() != nullptr && m_surface.geometry()->hasInteractiveTransaction() &&
+            !m_windowDragActive && !controlsInteractiveGeometry() &&
+            m_surface.platform()->systemInteractionReleased()) {
             static_cast<void>(finishNativeGeometryInteraction());
         }
 
@@ -2335,9 +2321,10 @@ bool ScreenshotPinnedWindow::nativeEvent(const QByteArray& eventType, void* mess
             native->message == WM_MOVING || native->message == WM_SIZING)
             snow_shot::runtime::RuntimeActivityTracker::shared().markActivity();
     }
-#endif
-    if (!m_closing && m_platform->handleNativeEvent(eventType, message, result))
+    if (!m_closing && pinned_platform::PinnedSurface::usesPhysicalDesktop() &&
+        PinnedWindowWindowsEvents::handle(*this, eventType, message, result))
         return true;
+#endif
     return QWidget::nativeEvent(eventType, message, result);
 }
 
@@ -2420,20 +2407,11 @@ bool ScreenshotPinnedWindow::present(const Config& requestedConfig,
 
     SNOW_SHOT_PIN_PERF_SCOPE("window.present");
     SNOW_SHOT_PIN_PERF_MILESTONE("window.present_enter");
-    const QRectF contentCanvasRect =
-        config.contentCanvasRect.isValid() && !config.contentCanvasRect.isEmpty()
-            ? config.contentCanvasRect.normalized()
-            : config.canvasSourceRect.normalized();
-    const QRectF surfaceCanvasRect =
-        config.surfaceCanvasRect.isValid() && !config.surfaceCanvasRect.isEmpty()
-            ? config.surfaceCanvasRect.normalized()
-            : contentCanvasRect;
+    const QRectF contentCanvasRect = config.canvasSourceRect.normalized();
     ScreenshotImageSource imageSource = config.imageSource;
     if (m_presented || isVisible() || config.screen == nullptr ||
         !config.nativeGeometry.isValid() || config.nativeGeometry.isEmpty() ||
         !contentCanvasRect.isValid() || contentCanvasRect.isEmpty() ||
-        !surfaceCanvasRect.isValid() || surfaceCanvasRect.isEmpty() ||
-        !surfaceCanvasRect.contains(contentCanvasRect) ||
         (!imageSource.isValid() && !config.imageLoader && !config.liveSource) ||
         (config.formattedTextDocument != nullptr &&
          (!std::isfinite(config.formattedTextDevicePixelRatio) ||
@@ -2482,8 +2460,6 @@ bool ScreenshotPinnedWindow::present(const Config& requestedConfig,
     setScreen(config.screen);
     m_canvasSourceRect = contentCanvasRect;
     m_backgroundCanvasRect = m_canvasSourceRect;
-    m_resultSurfaceCanvasRect = surfaceCanvasRect;
-    m_resultStyle = ScreenshotResultCompositor::normalizedStyle(config.resultStyle);
     m_imageSource = std::move(imageSource);
     m_animationSource = config.animationSource;
     m_presentationCompletion = std::move(completion);
@@ -2526,7 +2502,6 @@ bool ScreenshotPinnedWindow::present(const Config& requestedConfig,
                              ? preparedDisplay
                              : ScreenshotResultCompositor::normalizeImage(m_originalImage);
     if (!m_transformedImage.isNull()) {
-        // Keep the source mapping for baked images that extend beyond the content.
         m_imageSource.materializedImage = m_transformedImage;
     }
     m_originalPixelSize = !m_originalImage.isNull()
@@ -2634,10 +2609,8 @@ bool ScreenshotPinnedWindow::present(const Config& requestedConfig,
                               ? config.initialWindowSize
                               : config.nativeGeometry.size();
     restorePersistentState(config);
-    if ((!config.initialCanvasSession.isEmpty() &&
-         !m_runtime.restoreDocumentSession(config.initialCanvasSession)) ||
-        (config.initialCanvasSession.isEmpty() && !config.initialCanvasHistory.isEmpty() &&
-         !m_runtime.restoreDocumentHistory(config.initialCanvasHistory))) {
+    if (!config.initialCanvasSession.isEmpty() &&
+        !m_runtime.restoreDocumentSession(config.initialCanvasSession)) {
         finishPresentation(false);
         return false;
     }
@@ -2662,8 +2635,7 @@ bool ScreenshotPinnedWindow::present(const Config& requestedConfig,
         scaleBaseline, encodedSize, config.persistedScalePercent,
         config.restorePersistentState && (m_cropRect || !m_exactInitialWindowSize.isEmpty()));
     SNOW_SHOT_PIN_PERF_MILESTONE("window.state_initialized");
-    if (m_nativeGeometryController == nullptr ||
-        !m_nativeGeometryController->initialize(outerGeometry)) {
+    if (m_surface.geometry() == nullptr || !m_surface.geometry()->initialize(outerGeometry)) {
         qWarning("Pinned window presentation failed: stage=native_geometry_initialization");
         finishPresentation(false);
         return false;
@@ -2695,9 +2667,6 @@ bool ScreenshotPinnedWindow::present(const Config& requestedConfig,
             }
             m_transformedImage = config.initialPreparedAnimationFrame;
             m_backgroundCanvasRect = displayedCanvas;
-            const qreal effect = m_resultStyle.effectWidth();
-            m_resultSurfaceCanvasRect =
-                m_backgroundCanvasRect.adjusted(-effect, -effect, effect, effect);
         } else {
             rebuildTransformedImage(displayedCanvas);
         }
@@ -2706,8 +2675,7 @@ bool ScreenshotPinnedWindow::present(const Config& requestedConfig,
         m_screenshotRenderer->setImageSource(m_imageSource);
     }
     m_screenshotRenderer->setImageViewportPhysicalSize({});
-    m_screenshotRenderer->setPinnedResultSurface(m_backgroundCanvasRect, m_resultSurfaceCanvasRect,
-                                                 m_resultStyle);
+    m_screenshotRenderer->setPinnedResultSurface(m_backgroundCanvasRect);
     const bool deferContent = static_cast<bool>(m_imageLoader) || !m_imageSource.isMaterialized();
     m_canvas->setCanvasContentVisible(!deferContent);
     // The pinned renderer paints its image in renderBeforeCanvas, even when the
@@ -2740,7 +2708,7 @@ bool ScreenshotPinnedWindow::present(const Config& requestedConfig,
     if (QWindow* handle = windowHandle()) {
         handle->setMinimumSize(QSize(1, 1));
         connect(handle, &QWindow::screenChanged, this, [this]() {
-            if (m_platform->usesControlledInteraction())
+            if (m_surface.platform()->usesControlledInteraction())
                 reconcilePlatformEnvironment();
             else
                 scheduleNativeScaleAdoption();
@@ -2752,20 +2720,20 @@ bool ScreenshotPinnedWindow::present(const Config& requestedConfig,
         });
     }
     const auto applyInitialGeometry = [this, &config, outerGeometry] {
-        if (!m_platform->usesControlledInteraction())
+        if (!m_surface.platform()->usesControlledInteraction())
             return applyAndVerifyNativeGeometry(outerGeometry);
-        return m_platform->applyStablePlacement(
+        return m_surface.platform()->applyStablePlacement(
             config.placement.isValid()
                 ? decorationPlacement(config.placement, config.screen, true)
                 : pinned_platform::pinnedPlacement(outerGeometry, *config.screen),
             config.screen);
     };
     updateCanvasViewport();
-    if (!m_platform->attach() || !applyInitialGeometry()) {
+    if (!m_surface.platform()->attach() || !applyInitialGeometry()) {
         finishPresentation(false);
         return false;
     }
-    m_platformPlacement = m_platform->placement();
+    m_platformPlacement = m_surface.platform()->placement();
     SNOW_SHOT_PIN_PERF_MILESTONE("window.geometry_updated");
     SNOW_SHOT_PIN_PERF_MILESTONE("window.edit_controller_deferred");
 
@@ -2812,16 +2780,16 @@ bool ScreenshotPinnedWindow::present(const Config& requestedConfig,
         finishPresentation(false);
         return false;
     }
-    m_platformPlacement = m_platform->placement();
-    if (!m_nativeGeometryController->beginProgrammatic(
-            m_platform->usesControlledInteraction() ? observedNativeGeometry()
-                                                    : authoritativeNativeGeometry(),
+    m_platformPlacement = m_surface.platform()->placement();
+    if (!m_surface.geometry()->beginProgrammatic(
+            m_surface.platform()->usesControlledInteraction() ? observedNativeGeometry()
+                                                              : authoritativeNativeGeometry(),
             ScreenshotPinnedNativeGeometryController::Origin::InitialPlacement)) {
         hide();
         finishPresentation(false);
         return false;
     }
-    static_cast<void>(m_nativeGeometryController->commitTarget());
+    static_cast<void>(m_surface.geometry()->commitTarget());
     SNOW_SHOT_PIN_PERF_MILESTONE("window.post_show_geometry");
     m_presented = true;
     m_accessibility->update();
@@ -2868,7 +2836,7 @@ bool ScreenshotPinnedWindow::present(const Config& requestedConfig,
     if (config.presentationPolicy == PresentationPolicy::Activate && !hideToTopActive() &&
         !m_clickThroughActive) {
         raise();
-        static_cast<void>(m_platform->activate());
+        static_cast<void>(m_surface.platform()->activate());
         activateWindow();
         if (QWindow* handle = windowHandle()) {
             handle->requestActivate();
@@ -2923,18 +2891,62 @@ QRect ScreenshotPinnedWindow::authoritativeContentNativeGeometry() const {
 }
 
 QRectF ScreenshotPinnedWindow::contentViewRect() const {
-    const QRect content = currentContentNativeGeometry();
-    if (!content.isValid())
-        return {};
-    const qreal scale = pinned_platform::pinnedGeometryScale(devicePixelRatioF());
-    const qreal inset = snow_shot::presentation::pinnedShadowMargin() / scale;
-    return QRectF(QPointF(inset, inset), QSizeF(content.size()) / scale);
+    return contentViewport(currentContentNativeGeometry(),
+                           pinned_platform::pinnedGeometryScale(devicePixelRatioF()));
 }
 
-QRect ScreenshotPinnedWindow::contentWidgetRect() const {
-    const QRectF content = contentViewRect();
-    return QRect(QPoint(qCeil(content.left()), qCeil(content.top())),
-                 QPoint(qFloor(content.right()) - 1, qFloor(content.bottom()) - 1));
+bool ScreenshotPinnedWindow::containsContentPosition(const QPointF& position) const {
+    // The right and bottom edges belong to the frame. At fractional DPI the same
+    // edge can differ by round-off between the pointer and the viewport.
+    const auto inside = [](qreal value, qreal start, qreal end) {
+        return (value >= start || qFuzzyCompare(value, start)) && value < end &&
+               !qFuzzyCompare(value, end);
+    };
+    const QRectF viewport = contentViewRect();
+    return inside(position.x(), viewport.left(), viewport.right()) &&
+           inside(position.y(), viewport.top(), viewport.bottom());
+}
+
+std::optional<QTransform> ScreenshotPinnedWindow::appearanceToCanvasTransform() const {
+    if (!m_borderAppearance || m_borderAppearance->sourceSize.isEmpty() ||
+        !m_backgroundCanvasRect.isValid())
+        return std::nullopt;
+
+    return screenshot_pinned_crop_geometry::sourceToCanvas(
+        m_borderAppearance->sourceSize, m_imageTransform, m_backgroundCanvasRect);
+}
+
+std::optional<QRectF> ScreenshotPinnedWindow::imageCanvasRect() const {
+    if (m_borderAppearance && m_borderAppearance->hasShadow &&
+        m_borderAppearance->contentRect.isValid()) {
+        if (const auto mapping = appearanceToCanvasTransform())
+            return mapping->mapRect(m_borderAppearance->contentRect);
+    }
+    return std::nullopt;
+}
+
+QRectF ScreenshotPinnedWindow::imageViewRect(const QRectF& viewport) const {
+    if (!m_canvas || m_thumbnailMode || viewport.isEmpty())
+        return viewport;
+    const auto image = imageCanvasRect();
+    if (!image)
+        return viewport;
+    const QRectF bounds = m_canvas->canvasToViewTransform().mapRect(*image).translated(
+        m_canvas->mapTo(this, QPoint()));
+    return bounds.isValid() ? viewport.intersected(bounds) : viewport;
+}
+
+QRect ScreenshotPinnedWindow::toolbarAnchorNativeGeometry() const {
+    const QRect outer = currentNativeGeometry();
+    const QRect content = snow_shot::presentation::pinnedContentRect(outer);
+    const qreal scale = pinned_platform::pinnedGeometryScale(devicePixelRatioF());
+    const QRectF viewport = contentViewport(content, scale);
+    const QRectF image = imageViewRect(viewport);
+    if (image.isEmpty() || image == viewport)
+        return content;
+    const QRect anchor = ScreenshotPinnedGeometryMapping::roundedDeviceRect(
+        QTransform::fromScale(scale, scale).mapRect(image));
+    return anchor.isValid() ? anchor.translated(outer.topLeft()) : content;
 }
 
 bool ScreenshotPinnedWindow::borderResizeMarginEnabled() const {
@@ -2965,26 +2977,25 @@ std::optional<int> ScreenshotPinnedWindow::resizeHandleAt(const QPointF& positio
 }
 
 QRect ScreenshotPinnedWindow::observedNativeGeometry() const {
-    return m_platform ? m_platform->windowGeometry() : QRect();
+    return m_surface.observedGeometry();
 }
 
 QRect ScreenshotPinnedWindow::authoritativeNativeGeometry() const {
     if (m_attentionOrigin.isValid())
         return m_attentionOrigin;
-    return m_nativeGeometryController ? m_nativeGeometryController->authoritativeGeometry()
-                                      : QRect();
+    return m_surface.geometry() ? m_surface.geometry()->authoritativeGeometry() : QRect();
 }
 
 bool ScreenshotPinnedWindow::eventFilter(QObject* watched, QEvent* event) {
 #if defined(Q_OS_WIN) || defined(_WIN32)
     if (m_presented && !m_closing && watched == windowHandle() && event != nullptr &&
-        event->type() == QEvent::Expose &&
-        ScreenshotOriginalImagePreviewWindow::usesPhysicalGeometry() &&
-        !m_platform->usesControlledInteraction() && !m_auxiliaryWindowInteractionActive &&
+        event->type() == QEvent::Expose && pinned_platform::PinnedSurface::usesPhysicalDesktop() &&
+        !m_surface.platform()->usesControlledInteraction() &&
+        (!m_auxiliaryWindowInteractionActive || controlsInteractiveGeometry()) &&
         !m_forwardingNativeExposeEvent) {
         // QWidgetWindow flushes its layered backing store directly on exposure, bypassing
-        // UpdateRequest. After a hide/show, restore the pin's exact physical client extent
-        // once that dispatch finishes, before the preview samples the restored result area.
+        // UpdateRequest. Restore the physical rectangle after that dispatch, including
+        // during a drag whose geometry is controlled by the application.
         const QPointer<ScreenshotPinnedWindow> alive(this);
         m_forwardingNativeExposeEvent = true;
         QCoreApplication::sendEvent(watched, event);
@@ -2992,7 +3003,8 @@ bool ScreenshotPinnedWindow::eventFilter(QObject* watched, QEvent* event) {
             static_cast<void>(reconcilePassiveNativeGeometry());
         }
         if (alive) {
-            if (!m_closing && m_recognitionContent != nullptr) {
+            if (!m_closing && !m_auxiliaryWindowInteractionActive &&
+                m_recognitionContent != nullptr) {
                 m_recognitionContent->refreshOriginalImagePreview();
             }
             m_forwardingNativeExposeEvent = false;
@@ -3015,12 +3027,22 @@ bool ScreenshotPinnedWindow::eventFilter(QObject* watched, QEvent* event) {
     }
     if (handleMouseOperation(watched, event))
         return true;
+    // The host has first refusal for frame resizing. Only a press inside the viewport
+    // can start a canvas gesture. Captured strokes may still cross the frame.
+    if (watched == m_canvas &&
+        (event->type() == QEvent::MouseButtonPress ||
+         event->type() == QEvent::MouseButtonDblClick) &&
+        !containsContentPosition(
+            windowPositionForEvent(watched, static_cast<QMouseEvent*>(event)->position()))) {
+        event->accept();
+        return true;
+    }
     if (handleExportDrag(watched, event))
         return true;
     if (event->type() == QEvent::Enter || event->type() == QEvent::MouseMove ||
         event->type() == QEvent::DragEnter || event->type() == QEvent::DragMove)
         setControlsPointerInside(true);
-    if (m_platform->usesControlledInteraction() && handlePinnedGesture(watched, event))
+    if (m_surface.platform()->usesControlledInteraction() && handlePinnedGesture(watched, event))
         return true;
     if (event->type() == QEvent::Wheel &&
         (handleOpacityWheel(watched, static_cast<QWheelEvent*>(event)) ||
@@ -3035,7 +3057,7 @@ bool ScreenshotPinnedWindow::eventFilter(QObject* watched, QEvent* event) {
             (event->type() == QEvent::MouseButtonPress || event->type() == QEvent::MouseMove ||
              event->type() == QEvent::MouseButtonRelease)) {
             auto* mouse = static_cast<QMouseEvent*>(event);
-            if (m_platform->usesControlledInteraction() &&
+            if (m_surface.platform()->usesControlledInteraction() &&
                 event->type() == QEvent::MouseButtonPress && mouse->button() == Qt::LeftButton)
                 return beginControlledInteraction(mouse->globalPosition(), {});
             const QPoint physicalPosition =
@@ -3075,12 +3097,14 @@ bool ScreenshotPinnedWindow::eventFilter(QObject* watched, QEvent* event) {
         }
         return QWidget::eventFilter(watched, event);
     }
-    if (watched != m_canvas && watched != m_recognitionContent) {
+    if (watched != m_canvas) {
         return QWidget::eventFilter(watched, event);
     }
-    if (event->type() == QEvent::Leave && !m_windowDragActive)
+    // A drawing tool owns its own hover cursor when the canvas is interactive.
+    if (event->type() == QEvent::Leave && !m_windowDragActive && !m_systemSizingActive &&
+        editModeActive() && m_canvas->interactionEnabled())
         clearWindowDragCursor();
-    if (watched != m_canvas || !m_ocrMode || m_displayOcrPresentation == nullptr) {
+    if (!m_ocrMode || m_displayOcrPresentation == nullptr) {
         return QWidget::eventFilter(watched, event);
     }
 
@@ -3223,8 +3247,8 @@ void ScreenshotPinnedWindow::closeEvent(QCloseEvent* event) {
         m_geometryAnimation->stop();
     }
     m_geometryAnimating = false;
-    if (m_nativeGeometryController != nullptr) {
-        m_nativeGeometryController->beginClosing();
+    if (m_surface.geometry() != nullptr) {
+        m_surface.geometry()->beginClosing();
     }
     delete m_editController;
     m_editController = nullptr;
@@ -3275,17 +3299,8 @@ void ScreenshotPinnedWindow::moveEvent(QMoveEvent* event) {
     const QPoint logicalDelta = event != nullptr ? event->pos() - event->oldPos() : QPoint();
 
     QWidget::moveEvent(event);
-    bool passiveMismatch = false;
-    if (m_nativeGeometryController != nullptr) {
-        const auto phase = m_nativeGeometryController->phase();
-        const bool passive =
-            phase == ScreenshotPinnedNativeGeometryController::Phase::Stable ||
-            ((phase == ScreenshotPinnedNativeGeometryController::Phase::MovePending ||
-              phase == ScreenshotPinnedNativeGeometryController::Phase::ResizePending) &&
-             !m_nativeGeometryController->hasAcceptedInteractiveGeometry());
-        passiveMismatch =
-            passive && currentNativeGeometry() != m_nativeGeometryController->targetGeometry();
-    }
+    const bool passiveMismatch = shouldReconcileNativeGeometry() &&
+                                 currentNativeGeometry() != m_surface.geometry()->targetGeometry();
     if (m_editController != nullptr && !m_passiveGeometryReconciliationActive && !passiveMismatch) {
         m_editController->updateAfterPinnedWindowMove(logicalDelta);
     }
@@ -3323,14 +3338,13 @@ void ScreenshotPinnedWindow::showEvent(QShowEvent* event) {
 }
 
 void ScreenshotPinnedWindow::mouseReleaseEvent(QMouseEvent* event) {
-    if (event != nullptr && event->button() == Qt::LeftButton) {
+    if (event != nullptr && event->button() == Qt::LeftButton && !controlsInteractiveGeometry()) {
         static_cast<void>(finishNativeGeometryInteraction());
-    }
-    if (event != nullptr && event->button() == Qt::LeftButton && m_windowDragActive) {
-        finishWindowMove();
-        endAuxiliaryWindowInteraction();
-        event->accept();
-        return;
+        if (m_windowDragActive) {
+            finishWindowMove(false, event->modifiers());
+            event->accept();
+            return;
+        }
     }
     QWidget::mouseReleaseEvent(event);
 }
@@ -3521,6 +3535,9 @@ bool ScreenshotPinnedWindow::menuCommandAvailable(MenuCommand command) const {
     case MenuCommand::ImageCompression:
         return m_firstContentFramePublished &&
                (isLiveWindow() || !m_transformedImage.isNull() || m_imageSource.isValid());
+    case MenuCommand::ApplyCrop:
+    case MenuCommand::CancelCrop:
+        return cropActionsAllowed();
     case MenuCommand::ShowAllWindows:
     case MenuCommand::HideOtherWindows:
     case MenuCommand::CloseOtherWindows:
@@ -3557,6 +3574,12 @@ bool ScreenshotPinnedWindow::executeMenuCommand(MenuCommand command) {
             editLiveImage();
         else
             emit imageEditingRequested(m_persistenceId);
+        return true;
+    case MenuCommand::ApplyCrop:
+        applyCrop();
+        return true;
+    case MenuCommand::CancelCrop:
+        cancelCrop();
         return true;
     case MenuCommand::ShowAllWindows:
         showAllPinnedWindows();
@@ -3691,9 +3714,9 @@ void ScreenshotPinnedWindow::updateAnimationSuspension() {
     }
     const bool hiddenAtTop =
         m_hideToTop && m_hideToTop->state() == ScreenshotPinnedHideToTopController::State::Hidden;
-    m_animationPlayback->setSuspended(m_closing || m_cropJob.isValid() ||
-                                      !m_firstContentFramePublished || !isVisible() ||
-                                      m_platform->isMinimized() || m_thumbnailMode || hiddenAtTop);
+    m_animationPlayback->setSuspended(
+        m_closing || m_cropJob.isValid() || !m_firstContentFramePublished || !isVisible() ||
+        m_surface.platform()->isMinimized() || m_thumbnailMode || hiddenAtTop);
     m_animationPlayback->setRefreshRate(screen() ? screen()->refreshRate() : 60.0);
 }
 
@@ -3742,9 +3765,7 @@ void ScreenshotPinnedWindow::restorePaintedAnimationTransform() {
     m_animationTransformSnapshot.reset();
     m_imageTransform = snapshot.transform;
     m_backgroundCanvasRect = snapshot.backgroundRect;
-    m_resultSurfaceCanvasRect = snapshot.surfaceRect;
-    m_screenshotRenderer->setPinnedResultSurface(m_backgroundCanvasRect, m_resultSurfaceCanvasRect,
-                                                 m_resultStyle);
+    m_screenshotRenderer->setPinnedResultSurface(m_backgroundCanvasRect);
     updateCanvasViewport();
     updateControlsGeometry();
     schedulePersistence();
@@ -4719,23 +4740,11 @@ void ScreenshotPinnedWindow::updateBorderOutline() {
 
     QRectF borderOutline;
     QSizeF cornerRadii(0, 0);
-    if (m_borderAppearance && !m_borderAppearance->sourceSize.isEmpty() &&
-        !m_originalPixelSize.isEmpty()) {
-        const auto& appearance = *m_borderAppearance;
-        QTransform sourceScale;
-        sourceScale.scale(qreal(m_originalPixelSize.width()) / appearance.sourceSize.width(),
-                          qreal(m_originalPixelSize.height()) / appearance.sourceSize.height());
-        const QTransform rotation = QImage::trueMatrix(
-            m_imageTransform, m_originalPixelSize.width(), m_originalPixelSize.height());
-        const QRectF transformedBounds =
-            rotation.mapRect(QRectF(QPointF(), QSizeF(m_originalPixelSize)));
-        if (!transformedBounds.isEmpty()) {
-            QTransform toCanvas;
-            toCanvas.translate(m_backgroundCanvasRect.x(), m_backgroundCanvasRect.y());
-            toCanvas.scale(m_backgroundCanvasRect.width() / transformedBounds.width(),
-                           m_backgroundCanvasRect.height() / transformedBounds.height());
-            const QTransform sourceToCanvas = sourceScale * rotation * toCanvas;
-            const QTransform mapping = sourceToCanvas * m_canvas->canvasToViewTransform();
+    // Thumbnails and crops use the whole viewport, including any letterboxing.
+    if (!m_thumbnailMode && !m_cropRect) {
+        if (const auto sourceToCanvas = appearanceToCanvasTransform()) {
+            const auto& appearance = *m_borderAppearance;
+            const QTransform mapping = *sourceToCanvas * m_canvas->canvasToViewTransform();
             const bool singleRectangle =
                 !appearance.region ||
                 (!appearance.region->custom() && appearance.region->rectCount() == 1);
@@ -4752,13 +4761,6 @@ void ScreenshotPinnedWindow::updateBorderOutline() {
                 cornerRadii = mapping.mapRect(QRectF(0, 0, radius, radius)).size();
             }
         }
-    }
-    // Thumbnail presentation fills the entire viewport with an opaque background.
-    // Its rim must enclose that surface, not the fitted source image (which can
-    // leave letterboxing or rounded corners).
-    if (m_thumbnailMode || m_cropRect) {
-        borderOutline = {};
-        cornerRadii = QSizeF(0, 0);
     }
     static_cast<PinnedDecorationFrame*>(m_borderFrame)
         ->updateDecoration(
@@ -4784,9 +4786,9 @@ void ScreenshotPinnedWindow::updateTransparentLayer() {
     else if (m_transparentLayerMode == PinnedTransparentLayerMode::KeepTransparent)
         background = pinnedTransparentInputFill(m_opacityPercent);
     m_screenshotRenderer->setPinnedBackgroundColor(background);
-    m_platform->setTransparentPixelInput(!m_thumbnailMode && !m_liveNativePresentation &&
-                                         m_transparentLayerMode ==
-                                             PinnedTransparentLayerMode::ClickThrough);
+    m_surface.platform()->setTransparentPixelInput(!m_thumbnailMode && !m_liveNativePresentation &&
+                                                   m_transparentLayerMode ==
+                                                       PinnedTransparentLayerMode::ClickThrough);
 }
 
 void ScreenshotPinnedWindow::updateImageUpscalingMode() {
@@ -4799,14 +4801,14 @@ void ScreenshotPinnedWindow::updateImageUpscalingMode() {
 void ScreenshotPinnedWindow::updateCanvasViewport() {
     // Applying a group resize synchronously resizes both shell and canvas. Their resize
     // events still see the old group scale. The controller refreshes once placement is known.
-    if (m_selectionGeometryActive && m_systemSizingActive && m_platformApplying)
+    if (m_selectionGeometryActive && m_systemSizingActive && m_surface.isApplying())
         return;
     if (m_liveStatusView)
         m_liveStatusView->setGeometry(contentViewRect().toAlignedRect());
-    if (m_canvas == nullptr || m_platform->isMinimized()) {
+    if (m_canvas == nullptr || m_surface.platform()->isMinimized()) {
         return;
     }
-    if (!m_resultSurfaceCanvasRect.isValid() || m_resultSurfaceCanvasRect.isEmpty() ||
+    if (!m_backgroundCanvasRect.isValid() || m_backgroundCanvasRect.isEmpty() ||
         m_canvas->width() <= 0 || m_canvas->height() <= 0) {
         m_canvas->setTextEditingBounds(std::nullopt);
         return;
@@ -4815,7 +4817,7 @@ void ScreenshotPinnedWindow::updateCanvasViewport() {
     const QRect nativeGeometry = currentNativeGeometry();
     const qreal devicePixelRatio = pinned_platform::pinnedGeometryScale(
         m_canvas->devicePixelRatioF() > 0.0 ? m_canvas->devicePixelRatioF() : 1.0);
-    if (!m_platform->usesControlledInteraction() && nativeGeometry.isValid() &&
+    if (!m_surface.platform()->usesControlledInteraction() && nativeGeometry.isValid() &&
         nativeGeometry == authoritativeNativeGeometry() && !m_synchronizingViewportGeometry) {
         const ScreenshotPinnedGeometryMapping clientMapping(nativeGeometry, size(),
                                                             devicePixelRatio);
@@ -4905,11 +4907,15 @@ void ScreenshotPinnedWindow::setControlsPointerInside(bool inside) {
 }
 
 void ScreenshotPinnedWindow::updateControlsVisibility() {
+    updateControlsVisibility(imageViewRect(contentViewRect()).size());
+}
+
+void ScreenshotPinnedWindow::updateControlsVisibility(const QSizeF& imageSize) {
     if (m_closing)
         return;
     m_pointerPresence->setPresentation(
         {isVisible(), m_thumbnailMode, m_editController != nullptr && m_editController->editMode(),
-         m_clickThroughActive, contentViewRect().size(),
+         m_clickThroughActive, imageSize,
          snow_shot::storage::PinToScreenSettings().showWindowButtons()});
 }
 
@@ -4918,8 +4924,9 @@ void ScreenshotPinnedWindow::updateControlsGeometry() {
     if (m_closing) {
         return;
     }
+    const QRectF viewport = contentViewRect();
     if (m_scaleLabel != nullptr) {
-        m_scaleLabel->layoutIn(contentViewRect());
+        m_scaleLabel->layoutIn(viewport);
     }
     if (m_controlsPanel == nullptr) {
         return;
@@ -4927,11 +4934,12 @@ void ScreenshotPinnedWindow::updateControlsGeometry() {
     m_controlsPanel->adjustSize();
     const QSize panelSize = m_controlsPanel->sizeHint();
     m_controlsPanel->resize(panelSize);
-    const QRect bounds = contentWidgetRect();
+    const QRectF image = imageViewRect(viewport);
+    const QRect bounds = ScreenshotPinnedGeometryMapping::innerWidgetRect(image);
     m_controlsPanel->move(
         std::max(bounds.x(), bounds.x() + bounds.width() - panelSize.width() - kControlsInset),
         bounds.y() + kControlsInset);
-    updateControlsVisibility();
+    updateControlsVisibility(image.size());
     updateChildStackingOrder();
 }
 
@@ -5136,13 +5144,13 @@ void ScreenshotPinnedWindow::requestFirstContentFramePaint() {
 #if defined(Q_OS_WIN) || defined(_WIN32)
             if (!m_firstContentFramePublished) {
                 m_deferFirstFrameNativeFlush = true;
-                static_cast<void>(m_platform->synchronizePaint(true));
+                static_cast<void>(m_surface.platform()->synchronizePaint(true));
                 m_deferFirstFrameNativeFlush = false;
             }
             if (m_firstContentFramePublished) {
                 SNOW_SHOT_PIN_PERF_SCOPE("window.first_frame.native_sync");
                 SNOW_SHOT_PIN_PERF_COUNTER("paint.native_sync_calls", 1);
-                if (!m_platform->synchronizePaint(false)) {
+                if (!m_surface.platform()->synchronizePaint(false)) {
                     m_firstFramePaintSucceeded = false;
                 }
             }
@@ -5167,7 +5175,7 @@ void ScreenshotPinnedWindow::handleFirstContentFramePainted() {
     if (!m_deferFirstFrameNativeFlush) {
         SNOW_SHOT_PIN_PERF_SCOPE("window.first_frame.native_sync");
         SNOW_SHOT_PIN_PERF_COUNTER("paint.native_sync_calls", 1);
-        if (!m_platform->synchronizePaint(false)) {
+        if (!m_surface.platform()->synchronizePaint(false)) {
             m_firstFramePaintSucceeded = false;
         }
     }
@@ -5631,7 +5639,7 @@ void ScreenshotPinnedWindow::updateRecognitionContentGeometry() {
     if (m_recognitionContent == nullptr || m_canvas == nullptr) {
         return;
     }
-    const QRect viewportRect = contentWidgetRect();
+    const QRect viewportRect = ScreenshotPinnedGeometryMapping::innerWidgetRect(contentViewRect());
     if (viewportRect.isEmpty()) {
         m_recognitionEmptyViewportVisibility =
             m_recognitionEmptyViewportVisibility.value_or(false) ||
@@ -6351,7 +6359,7 @@ void ScreenshotPinnedWindow::configureRecognitionSession() {
                 auto snapshot = m_recognitionContent->imageSnapshot(
                     background.image, background.canvasRect,
                     m_screenshotRenderer->ocrFilteredImage(),
-                    m_screenshotRenderer->ocrFilteredCanvasRect(), m_resultStyle, true);
+                    m_screenshotRenderer->ocrFilteredCanvasRect(), true);
                 if (!snapshot)
                     return {};
                 reprojectPinnedRecognitionImage(*snapshot, background.displayedToExportCanvas);
@@ -6372,10 +6380,11 @@ void ScreenshotPinnedWindow::configureRecognitionSession() {
             {},
             {},
             [this](const ScreenshotOcrPresentation& presentation) {
+                QVector<int> changedLines;
                 if (m_displayOcrPresentation &&
-                    m_displayOcrPresentation->applyPreparedColors(presentation) &&
+                    m_displayOcrPresentation->applyPreparedColors(presentation, &changedLines) &&
                     m_recognitionContent)
-                    m_recognitionContent->updateOcrColors();
+                    m_recognitionContent->updateOcrColors(changedLines);
             },
             Qt::WindowModal,
             [this](ScreenshotRecognitionCopy intent) {
@@ -6519,25 +6528,27 @@ ScreenshotRecognitionWindow* ScreenshotPinnedWindow::ensureRecognitionContent() 
                 if (!source.isMaterialized()) {
                     return std::nullopt;
                 }
-                const bool physical = ScreenshotOriginalImagePreviewWindow::usesPhysicalGeometry();
-                const qreal scale = physical ? m_canvas->devicePixelRatioF() : 1.0;
+                const bool physical = pinned_platform::PinnedSurface::usesPhysicalDesktop();
                 const QRectF viewport = contentViewRect();
-                // Placement and pixels share the visible content origin, without the pin's
-                // permanent decoration margins (including when its shadow is hidden).
-                QRectF imageRect =
-                    m_canvas->canvasToViewTransform().mapRect(source.materializedCanvasRect);
-                imageRect.translate(-viewport.topLeft());
-                imageRect = QRectF(imageRect.topLeft() * scale, imageRect.size() * scale);
-                ScreenshotOriginalImagePreviewState state{
-                    source.materializedImage,
-                    imageRect,
-                    physical ? currentContentNativeGeometry()
-                             : QRectF(QPointF(mapToGlobal(QPoint())) + viewport.topLeft(),
-                                      viewport.size())
-                                   .toRect(),
-                    this,
-                    true,
-                    m_alwaysOnTop};
+                bool invertible = false;
+                const auto viewToCanvas = m_canvas->canvasToViewTransform().inverted(&invertible);
+                const QRectF visible =
+                    viewToCanvas.mapRect(viewport).intersected(visibleCanvasRect());
+                ScreenshotOriginalImagePreviewState state;
+                state.resultRect = physical
+                                       ? currentContentNativeGeometry()
+                                       : QRectF(QPointF(mapToGlobal(QPoint())) + viewport.topLeft(),
+                                                viewport.size())
+                                             .toRect();
+                state.transientOwner = this;
+                state.pinned = true;
+                state.staysOnTop = m_alwaysOnTop;
+                state.image = source.materializedImage;
+                if (!invertible ||
+                    !state.setSourceRegion(
+                        source.materializedCanvasRect, visible,
+                        snow_shot::storage::PinToScreenSettings().imageUpscalingMode()))
+                    return std::nullopt;
                 state.mouseWheelZoomMode = m_mouseWheelZoomMode;
                 return state;
             },
@@ -6873,8 +6884,8 @@ ScreenshotPinnedWindow::cachedPinnedExportSource(ScreenshotPinnedViewportExportS
     stream << request.visibleCanvasRect.has_value() << request.visibleCanvasRect.value_or(QRectF());
     stream << !request.textAnnotations.empty();
     stream << revision << request.backgroundCanvasRect << request.contentPixelSize
-           << encodeScreenshotResultStyle(request.resultStyle) << request.outputOpacity
-           << request.documentToCanvas << static_cast<qint32>(request.upscalingMode);
+           << request.outputOpacity << request.documentToCanvas
+           << static_cast<qint32>(request.upscalingMode);
     if (!m_pinnedRenderCache) {
         m_pinnedRenderCache = std::make_unique<PinnedRenderCache>();
         m_pinnedRenderCache->revision = revision;
@@ -6988,7 +6999,9 @@ ScreenshotPinnedImageSnapshot ScreenshotPinnedWindow::renderedImageSnapshot(View
     const QPointer<ScreenshotPinnedWindow> lifetime(this);
     const auto generation = m_presentationGeneration;
     const auto replacement = m_contentReplacementGeneration;
-    if (!animatedImage() && m_canvas != nullptr && !m_canvas->resetEditingStatePreservingTool())
+    if (!animatedImage() && m_canvas != nullptr &&
+        (!m_runtime.prepareForImageExport() || !lifetime || !m_canvas ||
+         !m_canvas->resetEditingStatePreservingTool()))
         return fail();
     if (!lifetime || m_closing || m_presentationGeneration != generation ||
         m_contentReplacementGeneration != replacement)
@@ -7011,23 +7024,19 @@ ScreenshotPinnedImageSnapshot ScreenshotPinnedWindow::renderedImageSnapshot(View
         recognitionVisible
             ? m_recognitionContent->imageSnapshot(displayed.image, displayed.canvasRect,
                                                   m_screenshotRenderer->ocrFilteredImage(),
-                                                  m_screenshotRenderer->ocrFilteredCanvasRect(), {})
+                                                  m_screenshotRenderer->ocrFilteredCanvasRect())
             : std::nullopt;
     // Tables and text editors paint their own viewport independently of image orientation.
     const bool widgetPresentation = recognitionVisible && !viewportOverlay;
     const auto background =
         options.ignoreTransform && !widgetPresentation ? exportBackground(true) : displayed;
     const auto& backgroundRect = background.canvasRect;
-    const QRectF surfaceRect = m_animationTransformSnapshot
-                                   ? m_animationTransformSnapshot->surfaceRect
-                                   : m_resultSurfaceCanvasRect;
-    if (surfaceRect.isEmpty() || backgroundRect.isEmpty() || background.image.isNull()) {
+    if (backgroundRect.isEmpty() || background.image.isNull()) {
         return fail();
     }
     // m_scalePercent retains the expanded geometry while a pin is a thumbnail.
     const auto appearance = screenshot_pinned_export::appearance(
-        background.image.size(), backgroundRect, m_scalePercent, m_opacityPercent, m_resultStyle,
-        options);
+        background.image.size(), backgroundRect, m_scalePercent, m_opacityPercent, options);
     if (!appearance)
         return fail();
     const auto surfaceScale = appearance->scale;
@@ -7047,7 +7056,7 @@ ScreenshotPinnedImageSnapshot ScreenshotPinnedWindow::renderedImageSnapshot(View
         background.image,
         backgroundRect,
         contentPixelSize,
-        appearance->style,
+        {},
         animatedImage() || recognitionImage ? decltype(m_runtime.smartEraseSnapshot()){}
                                             : m_runtime.smartEraseSnapshot(),
         appearance->opacity,
@@ -7071,17 +7080,11 @@ ScreenshotPinnedImageSnapshot ScreenshotPinnedWindow::renderedImageSnapshot(View
     request.clipboardPlacement =
         screenshotClipboardSelectionPlacement(geometry, geometry.size(), screen());
     ScreenshotClipboardAppearance clipboardAppearance;
-    clipboardAppearance.rasterSize =
-        ScreenshotResultCompositor::layoutForContent(contentPixelSize, appearance->style)
-            .outputRect.size();
+    clipboardAppearance.rasterSize = contentPixelSize;
     clipboardAppearance.checkerboardEnabled = m_checkerboardEnabled.value_or(false);
     clipboardAppearance.showBorder = m_showBorder;
     clipboardAppearance.showShadow = m_showShadow;
-    if (appearance->style.cornerRadius > 0 || appearance->style.effectWidth() > 0 ||
-        appearance->style.region) {
-        clipboardAppearance.borderAppearance =
-            screenshotSelectionBorderAppearance(contentPixelSize, appearance->style);
-    } else if (m_borderAppearance && !m_originalPixelSize.isEmpty()) {
+    if (m_borderAppearance && !m_originalPixelSize.isEmpty()) {
         auto border = *m_borderAppearance;
         QTransform sourceScale;
         sourceScale.scale(qreal(m_originalPixelSize.width()) / border.sourceSize.width(),
@@ -7142,12 +7145,14 @@ ScreenshotPinnedImageSnapshot ScreenshotPinnedWindow::renderedImageSnapshot(View
                     const auto image = m_originalImage;
                     const auto bounds = m_canvasSourceRect;
                     const auto originalLines = m_originalOcrPresentation->lines;
+                    const auto colorCache = m_originalOcrPresentation->colorCache;
                     request.prepareRecognitionOverlay =
-                        [preparation, image, bounds, originalLines](
+                        [preparation, image, bounds, originalLines, colorCache](
                             ScreenshotRecognitionImageSnapshot& output, const QImage& displayImage,
                             const std::function<bool()>& cancelled) {
                             ScreenshotOcrPresentation original;
                             original.lines = originalLines;
+                            original.colorCache = colorCache;
                             prepareScreenshotOcrTextColors(original, image, bounds);
                             if (cancelled && cancelled())
                                 return false;
@@ -7158,17 +7163,15 @@ ScreenshotPinnedImageSnapshot ScreenshotPinnedWindow::renderedImageSnapshot(View
                             ScreenshotOcrPresentation display;
                             display.lines = output.lines;
                             display.applyPreparedColors(original);
-                            QRect pixels;
-                            output.filteredImage = renderScreenshotOcrFilteredImage(
-                                displayImage, output.canvasRect, display,
-                                preparation.backgroundColor,
-                                std::max(qreal(1),
-                                         displayImage.width() / output.canvasRect.width()),
-                                &pixels);
-                            output.filteredCanvasRect = screenshotOcrFilteredImageCanvasRect(
-                                output.canvasRect, displayImage.size(), pixels);
+                            auto rendered =
+                                renderScreenshotOcrBackground(displayImage, output.canvasRect,
+                                                              display, preparation.backgroundColor);
+                            if (!rendered.applyContrast(display))
+                                return false;
+                            output.filteredImage = std::move(rendered.image);
+                            output.filteredCanvasRect = rendered.canvasRect;
                             output.lines = std::move(display.lines);
-                            return !output.filteredImage.isNull();
+                            return true;
                         };
                 }
             } else {
@@ -7222,7 +7225,17 @@ void ScreenshotPinnedWindow::beginExportDrag(ExportOptions options) {
     // Committing a pending edit can invalidate exports. Establish the new gesture
     // only after viewportArtifact has committed and captured that edit.
     const auto origin = m_exportDragOrigin;
+    const QPointer<ScreenshotPinnedWindow> lifetime(this);
+    const QPointer<QWidget> previousFocus(QApplication::focusWidget());
     auto artifact = viewportArtifact(ViewportExportMode::Complete, options);
+    // Resetting the canvas for export can take focus from the selectable document.
+    // Keep its keyboard shortcuts working if the drag is cancelled.
+    if (lifetime && m_hiddenTextSelection && m_hiddenTextSelectionFormatted && previousFocus &&
+        m_recognitionContent && m_recognitionContent->isAncestorOf(previousFocus) && m_canvas &&
+        m_canvas->hasFocus())
+        previousFocus->setFocus(Qt::OtherFocusReason);
+    if (!lifetime)
+        return;
     if (!artifact) {
         cancelExportDrag();
         return;
@@ -7767,7 +7780,7 @@ bool ScreenshotPinnedWindow::blocksMemoryTrimming() const {
         m_selectionGeometryActive || m_interactionPlacement || m_pinchActive || m_fileDragActive ||
         m_cropJob.isValid() || m_exportDragPreparing ||
         (m_dragExport && m_dragExport->dragging()) ||
-        (m_nativeGeometryController && m_nativeGeometryController->hasInteractiveTransaction()) ||
+        (m_surface.geometry() && m_surface.geometry()->hasInteractiveTransaction()) ||
         m_geometryAnimating || m_attentionPending || m_printPending || m_quickSavePending ||
         m_recognitionSavePending)
         return true;
@@ -8075,7 +8088,6 @@ bool ScreenshotPinnedWindow::replaceContent(ScreenshotClipboardContent content,
 
     QRectF sourceRect = m_canvasSourceRect;
     QRectF backgroundRect = m_backgroundCanvasRect;
-    QRectF surfaceRect = m_resultSurfaceCanvasRect;
     QSize initialSize = m_initialWindowSize;
     QRect expandedGeometry =
         m_thumbnailMode ? m_preThumbnailNativeGeometry : authoritativeNativeGeometry();
@@ -8093,17 +8105,12 @@ bool ScreenshotPinnedWindow::replaceContent(ScreenshotClipboardContent content,
                                  : sourceRect.height() / m_originalImage.height();
         sourceRect.setSize(QSizeF(content.image.width() * scaleX, content.image.height() * scaleY));
         backgroundRect.setSize(QSizeF(transformed.width() * scaleX, transformed.height() * scaleY));
-        surfaceRect = backgroundRect.adjusted(
-            m_resultSurfaceCanvasRect.left() - m_backgroundCanvasRect.left(),
-            m_resultSurfaceCanvasRect.top() - m_backgroundCanvasRect.top(),
-            m_resultSurfaceCanvasRect.right() - m_backgroundCanvasRect.right(),
-            m_resultSurfaceCanvasRect.bottom() - m_backgroundCanvasRect.bottom());
         const QSize oldOriented =
             m_quarterTurns % 2 ? m_initialWindowSize.transposed() : m_initialWindowSize;
-        QSize orientedSize(std::max(1, qRound(oldOriented.width() * surfaceRect.width() /
-                                              m_resultSurfaceCanvasRect.width())),
-                           std::max(1, qRound(oldOriented.height() * surfaceRect.height() /
-                                              m_resultSurfaceCanvasRect.height())));
+        QSize orientedSize(std::max(1, qRound(oldOriented.width() * backgroundRect.width() /
+                                              m_backgroundCanvasRect.width())),
+                           std::max(1, qRound(oldOriented.height() * backgroundRect.height() /
+                                              m_backgroundCanvasRect.height())));
         initialSize = (m_quarterTurns % 2) != 0 ? orientedSize.transposed() : orientedSize;
         expandedGeometry.setSize(snow_shot::presentation::pinnedOuterSize(
             QSize(std::max(1, qRound(orientedSize.width() * m_scalePercent / 100.0)),
@@ -8176,11 +8183,7 @@ bool ScreenshotPinnedWindow::replaceContent(ScreenshotClipboardContent content,
     m_initialTranslationVisible = false;
     m_translateAfterRecognition = false;
     m_recognitionTargetReady = false;
-    m_checkerboardEnabled =
-        styleHasTransparentShape(m_resultStyle, content.image.size())
-            ? std::optional<bool>(true)
-            : (content.isFormattedText() ? std::optional<bool>(false)
-                                         : std::optional<bool>(content.image.hasAlphaChannel()));
+    m_checkerboardEnabled = !content.isFormattedText() && content.image.hasAlphaChannel();
     m_originalImage = std::move(content.image);
     m_originalPixelSize = m_originalImage.size();
     m_transformedImage = std::move(transformed);
@@ -8197,7 +8200,6 @@ bool ScreenshotPinnedWindow::replaceContent(ScreenshotClipboardContent content,
     m_ocrSupported = !animatedImage() && screenshotOcrImageWithinPixelLimit(m_originalPixelSize);
     m_canvasSourceRect = sourceRect;
     m_backgroundCanvasRect = backgroundRect;
-    m_resultSurfaceCanvasRect = surfaceRect;
     m_initialWindowSize = initialSize;
     if (sizeChanged) {
         m_preserveScaleForSettledGeometry = true;
@@ -8216,7 +8218,7 @@ bool ScreenshotPinnedWindow::replaceContent(ScreenshotClipboardContent content,
     // The renderer revision invalidates the canvas's retained filter sources,
     // including replacements with identical geometry and unchanged annotations.
     m_screenshotRenderer->setImageSource(m_imageSource);
-    m_screenshotRenderer->setPinnedResultSurface(backgroundRect, surfaceRect, m_resultStyle);
+    m_screenshotRenderer->setPinnedResultSurface(backgroundRect);
     refreshColorSwatch();
     m_canvas->setCanvasContentVisible(true);
     updateCanvasViewport();
@@ -8336,7 +8338,7 @@ void ScreenshotPinnedWindow::printContent() {
                 {{QStringLiteral("request_kind"), QStringLiteral("pinned")},
                  {QStringLiteral("operation"), QString::number(replacement)},
                  {QStringLiteral("stage"), !snapshotSucceeded ? QStringLiteral("export_image")
-                                           : !printer ? QStringLiteral("service_destroyed")
+                                           : !printer         ? QStringLiteral("service_destroyed")
                                                       : QStringLiteral("service_rejected")}},
                 QtWarningMsg);
             finished({ScreenshotPrintService::Status::Failed,
@@ -8861,9 +8863,9 @@ void ScreenshotPinnedWindow::commitPreparedAnimationTransform(const QTransform& 
     const bool dimensionsChange = (m_quarterTurns % 2) != (quarterTurns % 2);
     const bool hadSnapshot = m_animationTransformSnapshot.has_value();
     if (!hadSnapshot)
-        m_animationTransformSnapshot = AnimationTransformSnapshot{
-            m_backgroundCanvasRect, m_resultSurfaceCanvasRect, m_imageTransform,
-            authoritativeContentNativeGeometry(), m_quarterTurns};
+        m_animationTransformSnapshot =
+            AnimationTransformSnapshot{m_backgroundCanvasRect, m_imageTransform,
+                                       authoritativeContentNativeGeometry(), m_quarterTurns};
     QScopedValueRollback<int> orientation(m_quarterTurns, quarterTurns);
     QScopedValueRollback<bool> preserveScale(m_preserveScaleForSettledGeometry);
     if (m_thumbnailMode) {
@@ -8890,19 +8892,15 @@ void ScreenshotPinnedWindow::commitPreparedAnimationTransform(const QTransform& 
     if (m_closing || !m_animationPlayback || source != m_animationSource)
         return;
     const QRectF previousBackground = m_backgroundCanvasRect;
-    const QRectF previousSurface = m_resultSurfaceCanvasRect;
     const QTransform previousTransform = m_imageTransform;
     const qreal scaleX = m_canvasSourceRect.width() / m_originalImage.width();
     const qreal scaleY = m_canvasSourceRect.height() / m_originalImage.height();
     m_backgroundCanvasRect.setSize(
         QSizeF(transformed.width() * scaleX, transformed.height() * scaleY));
-    const qreal effect = m_resultStyle.effectWidth();
-    m_resultSurfaceCanvasRect = m_backgroundCanvasRect.adjusted(-effect, -effect, effect, effect);
     m_imageTransform = transform;
     if (!m_animationPlayback->adoptPreparedTransform(
             {std::move(original), std::move(transformed), transform, frameIndex, token})) {
         m_backgroundCanvasRect = previousBackground;
-        m_resultSurfaceCanvasRect = previousSurface;
         m_imageTransform = previousTransform;
         // Native sizing and its rollback must use the restored orientation.
         m_quarterTurns = previousQuarterTurns;
@@ -8925,8 +8923,7 @@ void ScreenshotPinnedWindow::commitPreparedAnimationTransform(const QTransform& 
     orientation.commit();
     preserveScale.commit();
     m_requestedAnimationTransform.reset();
-    m_screenshotRenderer->setPinnedResultSurface(m_backgroundCanvasRect, m_resultSurfaceCanvasRect,
-                                                 m_resultStyle);
+    m_screenshotRenderer->setPinnedResultSurface(m_backgroundCanvasRect);
     updateCanvasViewport();
     updateControlsGeometry();
     schedulePersistence();
@@ -8967,12 +8964,9 @@ void ScreenshotPinnedWindow::rebuildTransformedImage(QRectF displayedCanvas) {
         snowCanvasTransformImage(m_originalImage, m_imageTransform, Qt::SmoothTransformation);
     m_transformedImage = ScreenshotResultCompositor::normalizeImage(m_transformedImage);
     m_backgroundCanvasRect = displayedCanvas;
-    const qreal effect = m_resultStyle.effectWidth();
-    m_resultSurfaceCanvasRect = m_backgroundCanvasRect.adjusted(-effect, -effect, effect, effect);
     m_imageSource = ScreenshotImageSource::fromImage(m_transformedImage, m_backgroundCanvasRect);
     m_screenshotRenderer->setImageSource(m_imageSource);
-    m_screenshotRenderer->setPinnedResultSurface(m_backgroundCanvasRect, m_resultSurfaceCanvasRect,
-                                                 m_resultStyle);
+    m_screenshotRenderer->setPinnedResultSurface(m_backgroundCanvasRect);
     if (m_hiddenTextSelection && m_formattedTextAvailable) {
         synchronizeHiddenTextSelection();
     } else if (m_ocrReady) {
@@ -9036,16 +9030,11 @@ void ScreenshotPinnedWindow::applyWheelScaleSteps(int steps, const QPointF& nati
         return;
     }
 
-    // Wheel scaling moves between configured percentage levels. Keep arbitrary
-    // values produced by native resizing or pinch gestures, but use the next
-    // level in the direction of travel instead of adding a step to that value.
     const int displayedScalePercent = qRound(m_scalePercent);
     if (step == 0)
         step = snow_shot::storage::PinToScreenSettings().mouseWheelZoomStep();
-    const double currentLevel = static_cast<double>(displayedScalePercent) / step;
-    const double level = steps > 0 ? std::floor(currentLevel) : std::ceil(currentLevel);
     const int targetPercent =
-        qBound(kMinimumScalePercent, qRound(level * step + steps * step), kMaximumScalePercent);
+        pinned_platform::PinnedSurface::wheelScalePercent(m_scalePercent, steps, step);
     if (targetPercent != displayedScalePercent) {
         applyPointerScale(targetPercent, nativeCursor);
     }
@@ -9304,8 +9293,8 @@ void ScreenshotPinnedWindow::adoptSettledNativeScale() {
     }
     if (m_preserveScaleForSettledGeometry) {
         constexpr int platformRoundingTolerance = 2;
-        const QSize requestedSize = m_nativeGeometryController != nullptr
-                                        ? m_nativeGeometryController->committedGeometry().size()
+        const QSize requestedSize = m_surface.geometry() != nullptr
+                                        ? m_surface.geometry()->committedGeometry().size()
                                         : QSize();
         if (qAbs(nativeGeometry.width() - requestedSize.width()) <= platformRoundingTolerance &&
             qAbs(nativeGeometry.height() - requestedSize.height()) <= platformRoundingTolerance) {
@@ -9592,7 +9581,8 @@ bool ScreenshotPinnedWindow::setClickThroughMode(bool enabled, bool* deferredEdi
         return true;
     }
     if (!enabled) {
-        if (internalWinId() != 0 && !m_platform->setInputTransparent(false) && !m_closing) {
+        if (internalWinId() != 0 && !m_surface.platform()->setInputTransparent(false) &&
+            !m_closing) {
             return false;
         }
         setAttribute(Qt::WA_TransparentForMouseEvents, false);
@@ -9634,7 +9624,7 @@ bool ScreenshotPinnedWindow::setClickThroughMode(bool enabled, bool* deferredEdi
     updateControlsGeometry();
 
     const auto rollback = [this](bool nativeTransitionAttempted) {
-        if (nativeTransitionAttempted && !m_platform->setInputTransparent(false)) {
+        if (nativeTransitionAttempted && !m_surface.platform()->setInputTransparent(false)) {
             // Native failure may happen after input was disabled. Keep the
             // independently interactive recovery controls until exit succeeds.
             setAttribute(Qt::WA_TransparentForMouseEvents, true);
@@ -9664,7 +9654,7 @@ bool ScreenshotPinnedWindow::setClickThroughMode(bool enabled, bool* deferredEdi
         rollback(false);
         return false;
     }
-    if (!m_platform->setInputTransparent(true)) {
+    if (!m_surface.platform()->setInputTransparent(true)) {
         rollback(true);
         return false;
     }
@@ -9719,7 +9709,7 @@ void ScreenshotPinnedWindow::setAlwaysOnTop(bool enabled) {
         return;
     }
     m_alwaysOnTop = enabled;
-    applyStaysOnTopFlag(this, enabled, m_platform.get());
+    applyStaysOnTopFlag(this, enabled, m_surface.platform());
     if (m_recognitionContent != nullptr) {
         m_recognitionContent->syncOriginalImagePreviewStacking(enabled);
     }
@@ -9782,7 +9772,7 @@ void ScreenshotPinnedWindow::setTransparentLayerMode(PinnedTransparentLayerMode 
 
 void ScreenshotPinnedWindow::shutdownClickThrough() {
     if (internalWinId() != 0) {
-        static_cast<void>(m_platform->setInputTransparent(false));
+        static_cast<void>(m_surface.platform()->setInputTransparent(false));
     }
     setAttribute(Qt::WA_TransparentForMouseEvents, false);
     setShowWithoutActivating(false);
@@ -9962,7 +9952,7 @@ bool ScreenshotPinnedWindow::applyWindowGeometry(const QRect& nativeGeometry,
     if (mutation != GeometryMutation::Attention)
         stopAttentionShake();
     if (!snow_shot::presentation::pinnedContentRect(nativeGeometry).isValid() ||
-        m_nativeGeometryController == nullptr) {
+        m_surface.geometry() == nullptr) {
         return false;
     }
 
@@ -9995,13 +9985,11 @@ bool ScreenshotPinnedWindow::applyWindowGeometry(const QRect& nativeGeometry,
     if (mutation == GeometryMutation::Move) {
         exitHideToTop();
     }
-    if (!m_nativeGeometryController->beginProgrammatic(nativeGeometry, origin)) {
+    if (!m_surface.geometry()->beginProgrammatic(nativeGeometry, origin)) {
         return false;
     }
 
-    if (!applyAndVerifyNativeGeometry(nativeGeometry) ||
-        !m_nativeGeometryController->acceptAppliedGeometry(
-            observedNativeGeometry(), m_platform->usesControlledInteraction())) {
+    if (!m_surface.applyTarget(screen())) {
         static_cast<void>(
             restoreCommittedNativeGeometry(mutation != GeometryMutation::HideToTop &&
                                            mutation != GeometryMutation::ContentReplacement));
@@ -10012,18 +10000,12 @@ bool ScreenshotPinnedWindow::applyWindowGeometry(const QRect& nativeGeometry,
 }
 
 bool ScreenshotPinnedWindow::applyAndVerifyNativeGeometry(const QRect& target) {
-    if (!target.isValid() || m_platformApplying)
-        return false;
-    const QScopedValueRollback<bool> guard(m_platformApplying, true);
-    if (!m_platform->applyGeometry(target, screen()))
-        return false;
-    const QRect actual = observedNativeGeometry();
-    return actual.isValid() && (m_platform->usesControlledInteraction() || actual == target);
+    return m_surface.applyAndVerify(target, screen());
 }
 
 void ScreenshotPinnedWindow::commitNativeGeometry(bool adoptScale) {
-    m_platformPlacement = m_platform->placement();
-    const auto change = m_nativeGeometryController->commitTarget();
+    m_platformPlacement = m_surface.platform()->placement();
+    const auto change = m_surface.geometry()->commitTarget();
     if (m_accessibility)
         m_accessibility->update();
     if (change.sizeChanged || change.dpiChanged) {
@@ -10039,35 +10021,39 @@ void ScreenshotPinnedWindow::commitNativeGeometry(bool adoptScale) {
 }
 
 void ScreenshotPinnedWindow::handleNativeGeometryObservation() {
-    if (!m_presented || m_closing || !m_nativeGeometryController || m_platformApplying ||
-        m_nativeRestoreInFlight || m_platform->isMinimized())
+    if (!m_presented || m_closing || !m_surface.geometry() || m_surface.isApplying() ||
+        m_nativeRestoreInFlight || m_surface.platform()->isMinimized())
         return;
     using Phase = ScreenshotPinnedNativeGeometryController::Phase;
-    if (m_nativeGeometryController->phase() == Phase::DpiChanging) {
-        const QRect target = m_nativeGeometryController->targetGeometry();
+    if (m_surface.geometry()->phase() == Phase::DpiChanging) {
+        const QRect target = m_surface.geometry()->targetGeometry();
         if (observedNativeGeometry() != target && !applyAndVerifyNativeGeometry(target)) {
             static_cast<void>(restoreCommittedNativeGeometry());
             return;
         }
-        if (m_nativeGeometryController->acceptAppliedGeometry(observedNativeGeometry()))
+        if (m_surface.geometry()->acceptAppliedGeometry(observedNativeGeometry()))
             commitNativeGeometry(true);
         else
             static_cast<void>(restoreCommittedNativeGeometry());
-    } else if (m_nativeGeometryController->phase() == Phase::Stable &&
-               observedNativeGeometry() != m_nativeGeometryController->authoritativeGeometry()) {
+    } else if (m_surface.geometry()->phase() == Phase::Stable &&
+               observedNativeGeometry() != m_surface.geometry()->authoritativeGeometry()) {
         static_cast<void>(restoreCommittedNativeGeometry());
     }
 }
 
+bool ScreenshotPinnedWindow::controlsInteractiveGeometry() const {
+    return m_interactionPlacement.has_value() || m_selectionGeometryActive;
+}
+
 bool ScreenshotPinnedWindow::finishNativeGeometryInteraction() {
-    if (m_nativeGeometryController == nullptr ||
-        !m_nativeGeometryController->hasInteractiveTransaction()) {
+    if (controlsInteractiveGeometry() || m_surface.geometry() == nullptr ||
+        !m_surface.geometry()->hasInteractiveTransaction()) {
         return false;
     }
 
-    const QRect target = m_nativeGeometryController->finishInteractiveTarget();
+    const QRect target = m_surface.geometry()->finishInteractiveTarget();
     if (!target.isValid() || target.isEmpty()) {
-        m_nativeGeometryController->cancelPendingInteraction();
+        m_surface.geometry()->cancelPendingInteraction();
         return false;
     }
 
@@ -10079,57 +10065,73 @@ bool ScreenshotPinnedWindow::finishNativeGeometryInteraction() {
     return true;
 }
 
+bool ScreenshotPinnedWindow::shouldReconcileNativeGeometry() const {
+    if (!m_surface.geometry())
+        return false;
+    using Phase = ScreenshotPinnedNativeGeometryController::Phase;
+    const auto phase = m_surface.geometry()->phase();
+    if (phase == Phase::Stable)
+        return true;
+    if (!m_surface.geometry()->hasInteractiveTransaction())
+        return false;
+    // A layered repaint can round the position between two key presses. The
+    // accepted target remains authoritative for application-driven drags.
+    // A system drag owns its own updates once USER32 starts moving the window.
+    return controlsInteractiveGeometry() ||
+           ((phase == Phase::MovePending || phase == Phase::ResizePending) &&
+            !m_surface.geometry()->hasAcceptedInteractiveGeometry());
+}
+
 bool ScreenshotPinnedWindow::reconcilePassiveNativeGeometry() {
     // Minimized rectangles describe the system's icon, not the pinned content.
     // Keep the committed content geometry until the native surface is restored.
-    if (m_platform->isMinimized())
+    if (m_surface.platform()->isMinimized())
         return false;
-    if (m_platform->usesControlledInteraction()) {
-        if (!m_presented || m_closing || m_platformApplying || m_interactionPlacement ||
+    if (m_surface.platform()->usesControlledInteraction()) {
+        if (!m_presented || m_closing || m_surface.isApplying() || m_interactionPlacement ||
             !m_platformPlacement || !screen() || m_platformReconciliationPending)
             return false;
-        const auto actual = m_platform->placement();
+        const auto actual = m_surface.platform()->placement();
         if (actual && actual->windowSize == m_platformPlacement->windowSize &&
             QLineF(actual->position, m_platformPlacement->position).length() < .01)
             return false;
-        m_platformApplying = true;
-        const bool restored = m_platform->applyStablePlacement(*m_platformPlacement, screen());
-        m_platformApplying = false;
+        const bool restored = m_surface.applyStablePlacement(*m_platformPlacement, screen());
         if (restored) {
-            m_platformPlacement = m_platform->placement();
-            if (m_nativeGeometryController->beginProgrammatic(
-                    m_platform->windowGeometry(),
+            m_platformPlacement = m_surface.platform()->placement();
+            if (m_surface.geometry()->beginProgrammatic(
+                    m_surface.platform()->windowGeometry(),
                     ScreenshotPinnedNativeGeometryController::Origin::Restoration))
-                static_cast<void>(m_nativeGeometryController->commitTarget());
+                static_cast<void>(m_surface.geometry()->commitTarget());
         }
         return restored;
     }
-    if (!m_presented || m_closing || m_nativeGeometryController == nullptr ||
-        internalWinId() == 0 || m_platformApplying || m_nativeRestoreInFlight)
+    if (!m_presented || m_closing || internalWinId() == 0 || m_surface.isApplying() ||
+        m_nativeRestoreInFlight || !shouldReconcileNativeGeometry())
         return false;
-    const auto phase = m_nativeGeometryController->phase();
-    const bool passive =
-        phase == ScreenshotPinnedNativeGeometryController::Phase::Stable ||
-        ((phase == ScreenshotPinnedNativeGeometryController::Phase::MovePending ||
-          phase == ScreenshotPinnedNativeGeometryController::Phase::ResizePending) &&
-         !m_nativeGeometryController->hasAcceptedInteractiveGeometry());
-    const QRect target = m_nativeGeometryController->targetGeometry();
-    if (!passive || !target.isValid() || target.isEmpty() ||
-        m_platform->windowGeometry() == target) {
+    const QRect target = m_surface.geometry()->targetGeometry();
+    if (!target.isValid() || target.isEmpty() || m_surface.platform()->windowGeometry() == target) {
         return false;
     }
 
-    const QScopedValueRollback<bool> guard(m_passiveGeometryReconciliationActive, true);
     // Layered-window publication rounds Qt's integer-DIP geometry. Restoring the
     // physical rectangle must preserve that freshly painted surface: discarding
     // it queues another expose, whose publication repeats the same rounding.
-    const bool reconciled = applyAndVerifyNativeGeometry(target);
-    if (reconciled) {
-        return true;
+    {
+        const QScopedValueRollback<bool> guard(m_passiveGeometryReconciliationActive, true);
+        if (applyAndVerifyNativeGeometry(target))
+            return true;
     }
-    qCritical("Pinned window passive native geometry could not be reconciled");
-    QTimer::singleShot(0, this, &QWidget::close);
 
+    // An active drag can still restore its press-time geometry. A failure on
+    // any selected pin must roll back the entire selection.
+    if (m_selectionGeometryActive && m_selectionController) {
+        m_selectionController->cancelGeometry();
+    } else if (m_interactionPlacement) {
+        endControlledInteraction(true);
+    } else {
+        qCritical("Pinned window passive native geometry could not be reconciled");
+        QTimer::singleShot(0, this, &QWidget::close);
+    }
     return false;
 }
 
@@ -10139,25 +10141,25 @@ bool ScreenshotPinnedWindow::restoreCommittedNativeGeometry(bool closeOnFailure)
     // while the geometry still does not match. Bail out of the nested call so
     // the controller state is never mutated re-entrantly and the outer call
     // finishes (and schedules its close-on-failure) instead of recursing.
-    if (m_nativeGeometryController == nullptr || m_nativeRestoreInFlight) {
+    if (m_surface.geometry() == nullptr || m_nativeRestoreInFlight) {
         return false;
     }
     m_nativeRestoreInFlight = true;
     const auto restoreGuard = qScopeGuard([this]() { m_nativeRestoreInFlight = false; });
 
-    m_nativeGeometryController->prepareRollback();
-    const QRect committed = m_nativeGeometryController->targetGeometry();
+    m_surface.geometry()->prepareRollback();
+    const QRect committed = m_surface.geometry()->targetGeometry();
     bool restored = committed.isValid() && !committed.isEmpty();
     restored = restored && applyAndVerifyNativeGeometry(committed);
     if (restored)
-        m_platformPlacement = m_platform->placement();
+        m_platformPlacement = m_surface.platform()->placement();
     if (restored) {
-        static_cast<void>(m_nativeGeometryController->finishRollback());
+        static_cast<void>(m_surface.geometry()->finishRollback());
         return true;
     }
 
     const QRect observed = observedNativeGeometry();
-    const QRect frame = m_platform->frameGeometry();
+    const QRect frame = m_surface.platform()->frameGeometry();
     qCritical("Pinned window native geometry could not be restored: target=(%d,%d %dx%d) "
               "observed=(%d,%d %dx%d) frame=(%d,%d %dx%d)",
               committed.x(), committed.y(), committed.width(), committed.height(), observed.x(),
@@ -10549,12 +10551,11 @@ void ScreenshotPinnedWindow::stopAttentionShake() {
         m_attentionAnimation->stop();
     const QRect origin = m_attentionOrigin;
     static_cast<void>(applyWindowGeometry(origin, GeometryMutation::Attention));
-    if (m_attentionPlacement && m_platform->usesControlledInteraction()) {
+    if (m_attentionPlacement && m_surface.platform()->usesControlledInteraction()) {
         // Keep subpixel desktop placement on platforms whose stable placement
         // has more precision than the integer geometry used by the animation.
-        const QScopedValueRollback<bool> applying(m_platformApplying, true);
-        if (m_platform->applyStablePlacement(*m_attentionPlacement, screen()))
-            m_platformPlacement = m_platform->placement();
+        if (m_surface.applyStablePlacement(*m_attentionPlacement, screen()))
+            m_platformPlacement = m_surface.platform()->placement();
     }
     m_attentionOrigin = {};
     m_attentionPlacement.reset();
@@ -10568,7 +10569,7 @@ void ScreenshotPinnedWindow::shakeForAttention() {
         return;
     }
     if (m_systemSizingActive || m_interactionPlacement ||
-        (m_nativeGeometryController && m_nativeGeometryController->hasInteractiveTransaction()))
+        (m_surface.geometry() && m_surface.geometry()->hasInteractiveTransaction()))
         return;
     showFromManagement();
     if (m_lockedMode)
@@ -10579,7 +10580,7 @@ void ScreenshotPinnedWindow::shakeForAttention() {
     m_attentionOrigin = authoritativeNativeGeometry();
     if (!m_attentionOrigin.isValid())
         return;
-    m_attentionPlacement = m_platform->placement();
+    m_attentionPlacement = m_surface.platform()->placement();
     if (!m_attentionAnimation) {
         m_attentionAnimation = new QVariantAnimation(this);
         m_attentionAnimation->setObjectName(QStringLiteral("screenshotPinnedShakeAnimation"));
@@ -10595,9 +10596,10 @@ void ScreenshotPinnedWindow::shakeForAttention() {
                 [this](const QVariant& value) {
                     if (!m_attentionOrigin.isValid())
                         return;
-                    const qreal scale = screen() && !m_platform->usesControlledInteraction()
-                                            ? screen()->devicePixelRatio()
-                                            : 1.0;
+                    const qreal scale =
+                        screen() && !m_surface.platform()->usesControlledInteraction()
+                            ? screen()->devicePixelRatio()
+                            : 1.0;
                     const QRect target =
                         m_attentionOrigin.translated(qRound(6.0 * scale * value.toDouble()), 0);
                     if (!applyWindowGeometry(target, GeometryMutation::Attention))
@@ -10925,8 +10927,8 @@ void ScreenshotPinnedWindow::retranslateCloseConfirmations() {
 }
 
 std::optional<QPoint> ScreenshotPinnedWindow::physicalCursorPosition() const {
-    if (m_platform->usesControlledInteraction() && screen()) {
-        const auto desktop = m_platform->pointerPosition();
+    if (m_surface.platform()->usesControlledInteraction() && screen()) {
+        const auto desktop = m_surface.platform()->pointerPosition();
         if (!desktop)
             return std::nullopt;
         return screen()->geometry().topLeft() +
@@ -10938,42 +10940,49 @@ std::optional<QPoint> ScreenshotPinnedWindow::physicalCursorPosition() const {
 }
 
 bool ScreenshotPinnedWindow::cursorMovementEnabled() const {
-    return !m_closing && (m_windowDragActive || (!m_ocrMode && m_editController != nullptr &&
-                                                 m_editController->editMode()));
+    return !m_closing && (m_windowDragActive || !m_ocrMode) && m_physicalCursor &&
+           m_physicalCursor->isSupported();
 }
 
 bool ScreenshotPinnedWindow::moveCursorOnePixel(const QPoint& direction) {
-    if (!cursorMovementEnabled() || m_physicalCursor == nullptr) {
+    if (!cursorMovementEnabled()) {
         return false;
     }
     int physicalStep = 1;
     const bool logical = pinned_platform::kPinnedGeometryUnits ==
                          pinned_platform::PinnedGeometryUnits::LogicalPixels;
     if (logical) {
-        const auto desktop = m_platform->pointerPosition();
+        const auto desktop = m_surface.platform()->pointerPosition();
         QScreen* pointerScreen = desktop ? pinned_platform::pinnedDisplayAt(*desktop) : screen();
         if (pointerScreen)
             physicalStep = std::max(1, qRound(pointerScreen->devicePixelRatio()));
     }
     endWindowShake(true);
-    auto result = m_physicalCursor->movePixels(direction, physicalStep);
-    if (logical && result.commandApplied())
-        result.position = physicalCursorPosition();
+    const auto result = m_physicalCursor->movePixels(direction, physicalStep,
+                                                     [this] { confirmPendingMouseDrag(); });
     if (!result.commandApplied()) {
         return false;
     }
-    if (!result.position.has_value()) {
+    const auto position = logical ? physicalCursorPosition() : result.position;
+    if (!position) {
         return true;
     }
 
-    if (!result.mouseMoveDispatched && m_interactionPlacement) {
-        if (const auto desktop = m_platform->pointerPosition())
+    // A system move already owns its press. For an application-owned drag the
+    // verified position supersedes any queued mouse sample, however the drag began.
+    if (m_mouseStroke && m_mouseStroke->physicalOrigin && m_mouseStroke->press.dragConfirmed() &&
+        m_mouseStroke->press.drag) {
+        if (m_mouseStroke->started || startPendingMouseDrag(nullptr))
+            updatePhysicalDrag(*position, true);
+    } else if (m_interactionPlacement && m_surface.platform()->usesControlledInteraction() &&
+               !result.mouseMoveDispatched) {
+        if (const auto desktop = m_surface.platform()->pointerPosition())
             updateControlledInteraction(*desktop);
     }
     // During a native drag, USER32 moves the window in response to the cursor.
     if (!m_windowDragActive && m_editController != nullptr &&
         m_editController->canvasColorSamplingActive()) {
-        m_editController->updateCanvasColorSamplingAfterCursorMove(result.position.value());
+        m_editController->updateCanvasColorSamplingAfterCursorMove(*position);
     }
     return true;
 }
@@ -10984,29 +10993,28 @@ bool ScreenshotPinnedWindow::startWindowMove(std::optional<QPoint> nativePress) 
         return false;
     }
     stopAttentionShake();
-    if (m_platform->usesControlledInteraction()) {
+    if (m_surface.platform()->usesControlledInteraction()) {
         return beginControlledInteraction(
-            m_platform->pointerPosition().value_or(QPointF(QCursor::pos())), {});
+            m_surface.platform()->pointerPosition().value_or(QPointF(QCursor::pos())), {});
     }
     QWindow* handle = windowHandle();
-    if (!windowDragEnabled() || m_nativeGeometryController == nullptr || handle == nullptr) {
+    if (!windowDragEnabled() || m_surface.geometry() == nullptr || handle == nullptr) {
         return false;
     }
     if (m_recognitionContent != nullptr && (m_ocrMode || m_hiddenTextSelection)) {
         m_recognitionContent->clearTextSelection();
     }
     const auto nativeCursor = physicalCursorPosition();
-    if (!nativeCursor ||
-        !m_nativeGeometryController->beginMove(nativePress.value_or(*nativeCursor)))
+    if (!nativeCursor || !m_surface.geometry()->beginMove(nativePress.value_or(*nativeCursor)))
         return false;
     // USER32 anchors its move at the current pointer. Apply the first drag delta inside
     // the same geometry transaction before the system takes over.
     const bool moved = nativePress && *nativePress != *nativeCursor;
     if (moved) {
-        const QRect target = m_nativeGeometryController->updateMove({}, *nativeCursor);
+        const QRect target = m_surface.geometry()->updateMove({}, *nativeCursor);
         // Crossing displays in the first move can synchronously adopt a new DPI target.
         if (!applyAndVerifyNativeGeometry(target) &&
-            observedNativeGeometry() != m_nativeGeometryController->targetGeometry()) {
+            observedNativeGeometry() != m_surface.geometry()->targetGeometry()) {
             static_cast<void>(restoreCommittedNativeGeometry());
             return false;
         }
@@ -11020,18 +11028,18 @@ bool ScreenshotPinnedWindow::startWindowMove(std::optional<QPoint> nativePress) 
     // size. Driving the move with per-message SetWindowPos calls instead
     // would make USER32 apply the destination DPI around the requested
     // top-left once the window body crosses, which native drags never do.
-    static_cast<void>(m_platform->activate());
+    static_cast<void>(m_surface.platform()->activate());
     const bool pauseHideEntry =
         hideToTopActive() && m_hideToTop->animation().state() == QAbstractAnimation::Running;
     if (pauseHideEntry) {
         m_hideToTop->animation().pause();
     }
-    if (m_platform->startSystemMove()) {
+    if (m_surface.platform()->startSystemMove()) {
         // Qt releases its mouse capture before posting SC_DRAGMOVE. Mark the
         // drag active after that handoff so WM_CAPTURECHANGED cannot cancel it.
         m_windowDragActive = true;
         setWindowDragCursor(Qt::ClosedHandCursor);
-        m_platform->setSystemMoveActive(true);
+        m_surface.platform()->setSystemMoveActive(true);
         beginWindowShake(QPointF(*nativeCursor), true);
         return true;
     }
@@ -11039,18 +11047,29 @@ bool ScreenshotPinnedWindow::startWindowMove(std::optional<QPoint> nativePress) 
     if (moved)
         static_cast<void>(restoreCommittedNativeGeometry());
     else
-        m_nativeGeometryController->cancelPendingInteraction();
+        m_surface.geometry()->cancelPendingInteraction();
     if (pauseHideEntry && hideToTopActive()) {
         m_hideToTop->animation().resume();
     }
     return false;
 }
 
-void ScreenshotPinnedWindow::finishWindowMove(bool cancel) {
+QPointF ScreenshotPinnedWindow::localCursorPosition() const {
+    // Use the same physical client coordinates as native hit testing.
+    if (const auto pointer = physicalCursorPosition()) {
+        const ScreenshotPinnedGeometryMapping mapping(currentNativeGeometry(), size(),
+                                                      devicePixelRatioF());
+        if (mapping.isValid())
+            return mapping.localPosition(*pointer);
+    }
+    return mapFromGlobal(QCursor::pos());
+}
+
+void ScreenshotPinnedWindow::finishWindowMove(bool cancel, Qt::KeyboardModifiers modifiers) {
     if (m_interactionPlacement)
         endControlledInteraction(cancel);
     endWindowShake(cancel);
-    m_platform->setSystemMoveActive(false);
+    m_surface.platform()->setSystemMoveActive(false);
     const bool wasActive = m_windowDragActive;
     m_windowDragActive = false;
     if (wasActive) {
@@ -11059,8 +11078,8 @@ void ScreenshotPinnedWindow::finishWindowMove(bool cancel) {
             m_hideToTop->animation().state() == QAbstractAnimation::Paused) {
             m_hideToTop->animation().resume();
         }
-        updateWindowDragCursor(mapFromGlobal(QCursor::pos()));
         endAuxiliaryWindowInteraction();
+        updateWindowDragCursor(localCursorPosition(), modifiers);
     }
 }
 
@@ -11093,7 +11112,7 @@ bool ScreenshotPinnedWindow::windowDragEligibleAt(const QPoint& position,
     if (!windowDragEligible() || !rect().contains(position) || isControlsPanelPosition(position)) {
         return false;
     }
-    if (!contentViewRect().contains(position))
+    if (!containsContentPosition(position))
         return true;
     // Alt reserves the press for moving the pin, including over selectable text.
     return modifiers.testFlag(Qt::AltModifier) || !(m_ocrMode || m_hiddenTextSelection) ||
@@ -11107,7 +11126,7 @@ bool ScreenshotPinnedWindow::windowMoveEligibleForPointer(const QPoint& position
         return false;
     }
     if (m_recognitionContent != nullptr && m_recognitionContent->isVisible() &&
-        m_recognitionContent->boxSelectionEnabled() && contentViewRect().contains(position) &&
+        m_recognitionContent->boxSelectionEnabled() && containsContentPosition(position) &&
         !modifiers.testFlag(Qt::ControlModifier)) {
         return modifiers.testFlag(Qt::AltModifier);
     }
@@ -11120,35 +11139,45 @@ bool ScreenshotPinnedWindow::windowMoveEnabledForPointer(const QPoint& position,
 }
 
 void ScreenshotPinnedWindow::setWindowDragCursor(Qt::CursorShape shape) {
-    if (m_windowDragCursorSet && cursor().shape() == shape)
-        return;
-    const QCursor cursor(shape);
-    if (m_canvas != nullptr) {
-        m_canvas->setCursorForLayer(SnowCanvasCursorLayer::Host, cursor);
-    }
-    setCursor(cursor);
-    if (m_recognitionContent != nullptr) {
-        m_recognitionContent->setCursor(cursor);
-    }
-    if (QWindow* handle = windowHandle()) {
-        handle->setCursor(cursor);
-    }
+    // An embedded widget can change the effective cursor independently. Repair
+    // only the affected surfaces so ordinary hover does not republish the cursor.
+    if (m_canvas && (!m_windowDragCursorSet || m_canvas->cursor().shape() != shape))
+        m_canvas->setCursorForLayer(SnowCanvasCursorLayer::Host, QCursor(shape));
+    if (!m_windowDragCursorSet || cursor().shape() != shape)
+        setCursor(shape);
+    if (m_recognitionContent && m_recognitionContent->cursor().shape() != shape)
+        m_recognitionContent->setCursor(shape);
+    if (auto* handle = windowHandle(); handle && handle->cursor().shape() != shape)
+        handle->setCursor(QCursor(shape));
     m_windowDragCursorSet = true;
 }
 
-void ScreenshotPinnedWindow::clearWindowDragCursor() {
-    if (!m_windowDragCursorSet) {
+void ScreenshotPinnedWindow::clearWindowDragCursor(std::optional<QPointF> hover) {
+    if (!m_windowDragCursorSet || m_deferCursorUpdate) {
         return;
     }
+    // The pin consumed the release. Text must get its cursor back even when the
+    // pointer remains stationary and no hover is delivered to the child.
+    const bool overText =
+        hover && m_recognitionContent && m_recognitionContent->isVisible() &&
+        !isControlsPanelPosition(hover->toPoint()) &&
+        m_recognitionContent->textHitAt(m_recognitionContent->mapFrom(this, *hover)) ==
+            ScreenshotRecognitionWindow::TextHit::Text;
     if (m_canvas != nullptr) {
         m_canvas->clearCursorForLayer(SnowCanvasCursorLayer::Host);
     }
     unsetCursor();
     if (m_recognitionContent != nullptr) {
-        m_recognitionContent->unsetCursor();
+        if (overText)
+            m_recognitionContent->setCursor(Qt::IBeamCursor);
+        else
+            m_recognitionContent->unsetCursor();
     }
     if (QWindow* handle = windowHandle()) {
-        handle->unsetCursor();
+        if (overText)
+            handle->setCursor(Qt::IBeamCursor);
+        else
+            handle->unsetCursor();
     }
     m_windowDragCursorSet = false;
 }
@@ -11158,7 +11187,7 @@ bool ScreenshotPinnedWindow::nativeTrackSizeConstraintsEnabled() const {
     // Windows clamps enlarged animation frames to the work area, and both the
     // requested geometry and its rollback fail. The limits include both ends
     // of each mutation so a thumbnail can also be smaller than the scale minimum.
-    return !m_closing && m_nativeGeometryController != nullptr;
+    return !m_closing && m_surface.geometry() != nullptr;
 }
 
 bool ScreenshotPinnedWindow::interactiveResizingEnabled() const {

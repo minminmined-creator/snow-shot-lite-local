@@ -345,6 +345,14 @@
             <translation>Border</translation>
         </message>
         <message>
+            <source>Border X-axis offset</source>
+            <translation>Border X-axis offset</translation>
+        </message>
+        <message>
+            <source>Border Y-axis offset</source>
+            <translation>Border Y-axis offset</translation>
+        </message>
+        <message>
             <source>Border color</source>
             <translation>Border color</translation>
         </message>
@@ -419,6 +427,14 @@
         <message>
             <source>Shadow</source>
             <translation>Shadow</translation>
+        </message>
+        <message>
+            <source>Shadow X-axis offset</source>
+            <translation>Shadow X-axis offset</translation>
+        </message>
+        <message>
+            <source>Shadow Y-axis offset</source>
+            <translation>Shadow Y-axis offset</translation>
         </message>
         <message>
             <source>Shadow color</source>
@@ -582,8 +598,16 @@
             <translation>Delete selected elements</translation>
         </message>
         <message>
+            <source>Draw from center</source>
+            <translation>Draw from center</translation>
+        </message>
+        <message>
             <source>Draw straight line</source>
             <translation>Draw straight line</translation>
+        </message>
+        <message>
+            <source>Duplicate latest region</source>
+            <translation>Duplicate latest region</translation>
         </message>
         <message>
             <source>Endpoint snapping</source>
@@ -608,10 +632,6 @@
         <message>
             <source>Scale from center</source>
             <translation>Scale from center</translation>
-        </message>
-        <message>
-            <source>Selection aspect ratio snap</source>
-            <translation>Selection aspect ratio snap</translation>
         </message>
         <message>
             <source>Switch color format</source>

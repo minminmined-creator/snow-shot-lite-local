@@ -8,7 +8,7 @@
 #include "snow_shot/presentation/screenshottoolbarwindow.h"
 #include "snow_shot/presentation/screenshotoverlayeventsink.h"
 #include "snow_shot/presentation/screenshotoverlaywindow.h"
-#include "snow_draw_engine_qt/snow_canvas_widget.h"
+#include "snow_draw_qt/snow_canvas_widget.h"
 #include "../pinned/screenshotpintoperfinstrumentation.h"
 
 #include <QGuiApplication>
@@ -212,22 +212,15 @@ void ScreenshotOverlayCoordinator::updateOverlayState(
 }
 
 void ScreenshotOverlayCoordinator::setScrollingCaptureMode(
-    const ScreenshotDisplaySession& displaySession, bool enabled) {
+    const ScreenshotDisplaySession& displaySession, std::optional<QRect> viewport) {
     displaySession.forEachActiveOverlay(
-        [enabled](qsizetype, const CapturedDisplayModel&, ScreenshotOverlayWindow* overlay) {
-            if (overlay == nullptr) {
+        [viewport](qsizetype, const CapturedDisplayModel&, ScreenshotOverlayWindow* overlay) {
+            if (!overlay)
                 return;
-            }
-            SnowCanvasWidget* canvas = overlay->canvas();
-            if (enabled) {
-                if (canvas != nullptr) {
-                    canvas->clearCursorForLayer(SnowCanvasCursorLayer::Host);
-                }
-                overlay->setScrollingCaptureMode(true);
-                return;
-            }
-
-            overlay->setScrollingCaptureMode(false);
+            if (viewport && overlay->canvas())
+                overlay->canvas()->clearCursorForLayer(SnowCanvasCursorLayer::Host);
+            // Switching modes repaints synchronously, before the first frame is captured.
+            overlay->setScrollingCaptureMode(viewport.has_value(), viewport.value_or(QRect{}));
         });
 }
 
@@ -293,18 +286,18 @@ void ScreenshotOverlayCoordinator::setScrollingResultPreview(
         return;
     }
     const auto* statusOwner = scrollingStatusOwner(displaySession, selection);
-    displaySession.forEachActiveOverlay([&](qsizetype, const CapturedDisplayModel& display,
-                                            ScreenshotOverlayWindow* overlay) {
-        if (overlay == nullptr) {
-            return;
-        }
-        if (selection.intersects(ScreenshotGeometryMapper::displayCanvasRect(display))) {
-            overlay->setScrollingResultPreview(image, selection, overlay == statusOwner,
-                                               cropGuides);
-        } else {
-            overlay->clearScrollingResultPreview();
-        }
-    });
+    displaySession.forEachActiveOverlay(
+        [&](qsizetype, const CapturedDisplayModel& display, ScreenshotOverlayWindow* overlay) {
+            if (overlay == nullptr) {
+                return;
+            }
+            if (selection.intersects(ScreenshotGeometryMapper::displayCanvasRect(display))) {
+                overlay->setScrollingResultPreview(image, selection, overlay == statusOwner,
+                                                   cropGuides);
+            } else {
+                overlay->clearScrollingResultPreview();
+            }
+        });
 }
 
 void ScreenshotOverlayCoordinator::clearScrollingResultPreview(
@@ -533,18 +526,16 @@ ScreenshotColorPickerWindow* ScreenshotOverlayCoordinator::colorPicker() const {
 
 void ScreenshotOverlayCoordinator::sampleColorPicker(const QImage& image, const QRect& physicalRect,
                                                      const QPoint& physicalPoint,
-                                                     const QImage& cursorPatch,
-                                                     const QRect& cursorPixelRect) {
-    m_uiHost.sampleColorPicker(image, physicalRect, physicalPoint, cursorPatch, cursorPixelRect);
+                                                     const ScreenshotCursorPatch& cursor) {
+    m_uiHost.sampleColorPicker(image, physicalRect, physicalPoint, cursor);
 }
 
 void ScreenshotOverlayCoordinator::updateColorPicker(
     ScreenshotOverlayWindow* overlay, const QImage& image, const QRect& physicalRect,
     const QPoint& physicalPoint, const QPointF& localPosition,
-    const ScreenshotCoordinateDisplayValues& displayValues, const QImage& cursorPatch,
-    const QRect& cursorPixelRect) {
+    const ScreenshotCoordinateDisplayValues& displayValues, const ScreenshotCursorPatch& cursor) {
     m_uiHost.updateColorPicker(overlay, image, physicalRect, physicalPoint, localPosition,
-                               displayValues, cursorPatch, cursorPixelRect);
+                               displayValues, cursor);
 }
 
 void ScreenshotOverlayCoordinator::hideColorPicker() {

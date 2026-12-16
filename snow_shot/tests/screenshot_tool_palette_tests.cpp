@@ -24,8 +24,8 @@
 #include "snow_shot/storage/configurationstore.h"
 #include "snow_shot/storage/settingsadapters.h"
 #include "snow_shot/shortcuts/shortcutdisplayservice.h"
-#include "snow_draw_engine_qt/snow_canvas_widget.h"
-#include "snow_draw_engine_qt/snow_canvas_runtime.h"
+#include "snow_draw_qt/snow_canvas_widget.h"
+#include "snow_draw_qt/snow_canvas_runtime.h"
 #include "../src/presentation/tools/screenshottoolpalettebuttons.h"
 #include "../src/presentation/tools/screenshottoolpalettestylecomponents.h"
 #include "../src/presentation/tools/screenshottoolpalettestylepresets.h"
@@ -138,10 +138,9 @@ void canvasToolBindingsRespectCapabilitiesAndLifetime() {
         });
         for (const auto& descriptor : screenshotCanvasTools) {
             require(paletteToolForCanvasTool(descriptor.canvasTool) == descriptor.paletteTool &&
-                        activeToolForCanvasTool(descriptor.canvasTool) == descriptor.activeTool,
+                        activeToolForCanvasTool(descriptor.canvasTool) == descriptor.activeTool &&
+                        paletteToolForActiveTool(descriptor.activeTool) == descriptor.paletteTool,
                     "drawing commands share one round-trip tool mapping");
-        }
-        for (const auto& descriptor : screenshotCanvasToolRequests) {
             const int before = requests;
             (palette.*descriptor.requested)();
             require(requested == descriptor.canvasTool && requests == before + 1,
@@ -149,7 +148,7 @@ void canvasToolBindingsRespectCapabilitiesAndLifetime() {
         }
     }
     const int afterOwnerDestroyed = requests;
-    for (const auto& descriptor : screenshotCanvasToolRequests)
+    for (const auto& descriptor : screenshotCanvasTools)
         (palette.*descriptor.requested)();
     require(requests == afterOwnerDestroyed, "destroyed hosts disconnect all drawing commands");
     QObject globalOwner;
@@ -158,7 +157,7 @@ void canvasToolBindingsRespectCapabilitiesAndLifetime() {
         [](SnowCanvasTool tool) {
             return tool != SnowCanvasTool::AutoFilter && tool != SnowCanvasTool::Magnifier;
         });
-    for (const auto& descriptor : screenshotCanvasToolRequests) {
+    for (const auto& descriptor : screenshotCanvasTools) {
         const int before = requests;
         (palette.*descriptor.requested)();
         const bool enabled = descriptor.canvasTool != SnowCanvasTool::AutoFilter &&
@@ -781,6 +780,7 @@ void recordingFollowMouseOptionsAreIndependentAndLazy() {
     };
     const auto smoothName = QStringLiteral("screenRecordingFollowMouseSmoothMovement");
     const auto jitterName = QStringLiteral("screenRecordingFollowMouseReduceJitter");
+    const auto optimizeName = QStringLiteral("screenRecordingFollowMouseOptimizeFullScreen");
     const QPoint previousCursor = QCursor::pos();
     const auto restoreCursor = qScopeGuard([&] { QCursor::setPos(previousCursor); });
     const QPoint local = trigger->rect().center();
@@ -801,14 +801,16 @@ void recordingFollowMouseOptionsAreIndependentAndLazy() {
     popover->show();
     auto* smooth = checkbox(smoothName);
     auto* jitter = checkbox(jitterName);
+    auto* optimize = checkbox(optimizeName);
     auto* layout = popover->contentWidget()->layout();
-    require(popover->isVisible() && !trigger->isChecked() && smooth && jitter && layout &&
-                layout->count() == 2 && layout->itemAt(0)->widget() == smooth &&
-                layout->itemAt(1)->widget() == jitter &&
+    require(popover->isVisible() && !trigger->isChecked() && smooth && jitter && optimize &&
+                layout && layout->count() == 3 && layout->itemAt(0)->widget() == smooth &&
+                layout->itemAt(1)->widget() == jitter && layout->itemAt(2)->widget() == optimize &&
                 smooth->text() == QStringLiteral("Smooth movement") &&
-                jitter->text() == QStringLiteral("Reduce jitter"),
+                jitter->text() == QStringLiteral("Reduce jitter") &&
+                optimize->text() == QStringLiteral("Optimize full-screen recording"),
             "Follow mouse options can be configured with the main toggle off");
-    for (auto* option : {smooth, jitter}) {
+    for (auto* option : {smooth, jitter, optimize}) {
         require(option->isChecked() && option->isEnabled() &&
                     option->accessibleName() == option->text() &&
                     !option->accessibleDescription().isEmpty(),
@@ -816,6 +818,10 @@ void recordingFollowMouseOptionsAreIndependentAndLazy() {
     }
     int smoothChanges = 0;
     int jitterChanges = 0;
+    int optimizeChanges = 0;
+    QObject::connect(&palette,
+                     &ScreenshotToolPalette::recordingFollowMouseOptimizeFullScreenChanged,
+                     &palette, [&](bool) { ++optimizeChanges; });
     QObject::connect(&palette, &ScreenshotToolPalette::recordingFollowMouseSmoothMovementChanged,
                      &palette, [&](bool) { ++smoothChanges; });
     QObject::connect(&palette, &ScreenshotToolPalette::recordingFollowMouseReduceJitterChanged,
@@ -824,11 +830,13 @@ void recordingFollowMouseOptionsAreIndependentAndLazy() {
     require(!smooth->isChecked() && jitter->isChecked() && !trigger->isChecked(),
             "changing Smooth movement leaves Reduce jitter and Follow mouse untouched");
     jitter->click();
+    optimize->click();
     trigger->click();
-    require(smoothChanges == 1 && jitterChanges == 1 && !smooth->isChecked() &&
-                !jitter->isChecked() && trigger->isChecked(),
+    require(smoothChanges == 1 && jitterChanges == 1 && optimizeChanges == 1 &&
+                !optimize->isChecked() && !smooth->isChecked() && !jitter->isChecked() &&
+                trigger->isChecked(),
             "the options and main toggle act independently");
-    palette.setRecordingFollowMouseOptions(false, true);
+    palette.setRecordingFollowMouseOptions(false, true, false);
     require(!smooth->isChecked() && jitter->isChecked() && smoothChanges == 1 && jitterChanges == 1,
             "programmatic preference changes update the options without emitting user signals");
     require(palette.setPhysicalScale(1.5) && layout->spacing() == 12 &&
@@ -840,6 +848,8 @@ void recordingFollowMouseOptionsAreIndependentAndLazy() {
     require(popover->isVisible() &&
                 smooth->text() == QStringLiteral("Translated Smooth movement") &&
                 jitter->text() == QStringLiteral("Translated Reduce jitter") &&
+                optimize->text() == QStringLiteral("Translated Optimize full-screen recording") &&
+                optimize->accessibleName() == optimize->text() &&
                 smooth->accessibleName() == smooth->text() &&
                 jitter->accessibleName() == jitter->text() &&
                 smooth->accessibleDescription().startsWith(QStringLiteral("Translated ")) &&
@@ -855,7 +865,7 @@ void recordingFollowMouseOptionsAreIndependentAndLazy() {
     exportSettings->click();
     popover->show();
     require(popover->isVisible() && !checkbox(smoothName)->isChecked() &&
-                checkbox(jitterName)->isChecked(),
+                checkbox(jitterName)->isChecked() && !checkbox(optimizeName)->isChecked(),
             "recreated Follow mouse options restore their individual preferences");
     palette.setRecordingSession(ScreenshotToolPalette::RecordingSessionStatus::starting());
     require(!popover->isEnabled() && !popover->isVisible() && !trigger->isEnabled(),
@@ -2963,12 +2973,13 @@ void styleToolReuseMapPreservesEveryCompatibleRole() {
                 "the style reuse map should report exact retained/created/destroyed counts");
     };
 
-    verify(Tool::RectangleHighlight, Tool::BrushHighlight, {"highlight-mode", "highlight-color"}, 1,
-           1);
+    verify(Tool::RectangleHighlight, Tool::BrushHighlight,
+           {"highlight-mode", "highlight-color", "highlight-border", "brush-width"}, 0, 0);
     verify(Tool::RectangleFilter, Tool::BrushFilter,
-           {"filter-mode", "filter-type", "filter-intensity"}, 0, 1);
+           {"filter-mode", "filter-type", "brush-width", "filter-intensity", "filter-regions"}, 0,
+           0);
     verify(Tool::Text, Tool::SequenceNumber, {"foreground-color", "text-font", "text-fill"}, 4, 3);
-    verify(Tool::BrushHighlight, Tool::BrushFilter, {"brush-width"}, 2, 3);
+    verify(Tool::BrushHighlight, Tool::BrushFilter, {"brush-width"}, 3, 4);
     verify(Tool::Spotlight, Tool::Watermark, {"opacity"}, 3, 8);
     verify(Tool::Shape, Tool::Spotlight, {"shape-kind", "corner-radius"}, 3, 2);
     verify(Tool::Spotlight, Tool::Shape, {"shape-kind", "corner-radius"}, 2, 3);
@@ -5883,6 +5894,15 @@ void sharedToolbarLayoutModelOperationsAreDeterministic() {
              QStringLiteral("arrow"), QStringLiteral("free-draw"));
     exercise(ScreenshotToolbarLayoutKind::PinnedActionTools, QStringLiteral("barcode-recognition"),
              QStringLiteral("table-recognition"), QStringLiteral("text-translation"));
+    exercise(ScreenshotToolbarLayoutKind::ImageEditingActionTools, QStringLiteral("crop-rows"),
+             QStringLiteral("pin-to-screen"), QStringLiteral("expand-columns"));
+    for (const auto kind : {ScreenshotToolbarLayoutKind::ActionTools,
+                            ScreenshotToolbarLayoutKind::PinnedActionTools}) {
+        const auto ids = defaultOrder(kind);
+        for (const auto& strip : snow_shot::presentation::toolbar_layout::imageEditingStripTools)
+            require(!ids.contains(QLatin1String(strip.id)),
+                    "crop and expansion tools must be exclusive to image editing");
+    }
     exercise(ScreenshotToolbarLayoutKind::ActionTools, QStringLiteral("barcode-recognition"),
              QStringLiteral("table-recognition"), QStringLiteral("record-screen"));
 
@@ -9357,8 +9377,7 @@ void hiddenToolbarShortcutsPreserveToolsAndLayouts() {
                 true;
             options.actions =
                 ScreenshotToolPalette::CopyAction | ScreenshotToolPalette::CancelAction;
-            // A Pin action with the pinned layout belongs to Image Editing and is fixed.
-            // The actual pinned toolbar does not expose that action.
+            // The pinned toolbar does not expose a second Pin action.
             if (actionKind == ScreenshotToolbarLayoutKind::ActionTools)
                 options.actions |= ScreenshotToolPalette::PinAction;
             options.actionToolsLayoutKind = actionKind;
@@ -10356,38 +10375,86 @@ void highlightVariantsUseConfiguredPopoverGroup() {
             "leaving the highlight tools should clear the trigger and option states");
 }
 
-void highlightStyleToolbarWidthTracksActiveMode() {
+void modeSwitchesKeepStyleEditorsInPlace() {
+    using Tool = ScreenshotToolPalette::Tool;
     ScreenshotToolPalette::Options options;
     options.showHighlightTool = true;
+    options.showFilterTool = true;
+    options.showEraserTool = true;
     ScreenshotToolPalette palette(options);
+    palette.show();
+    int edits = 0;
+    int categories = 0;
+    palette.setStyleEditHandler([&](const SnowCanvasStyleEdit&) {
+        ++edits;
+        return true;
+    });
+    QObject::connect(&palette, &ScreenshotToolPalette::autoFilterCategoryRequested,
+                     [&] { ++categories; });
 
-    const auto expectedPanelSize = [&palette](const char* objectName) {
-        QWidget* controls = palette.findChild<QWidget*>(QString::fromUtf8(objectName));
-        require(controls != nullptr, "highlight style controls should be present");
-        require(controls->layout() != nullptr, "highlight controls should have a layout");
-        controls->layout()->activate();
-
-        const QMargins margins = palette.stylePanel()->layout()->contentsMargins();
-        return controls->sizeHint() +
-               QSize(margins.left() + margins.right(), margins.top() + margins.bottom());
+    const auto checkFamily = [&](const QList<Tool>& modes, const QList<QByteArray>& roles) {
+        QList<QRect> initial;
+        for (const Tool mode : modes) {
+            palette.setActiveTool(mode);
+            palette.prepareForDisplay();
+            QCoreApplication::processEvents();
+            QList<QRect> geometry{palette.stylePanel()->geometry(), palette.fullContentRect()};
+            require(palette.fullContentRect().width() >= palette.stylePanel()->width(),
+                    "toolbar placement must account for the complete style row");
+            for (const auto& role : roles) {
+                auto* editor = styleEditorRoot(palette.stylePanel(), role.constData());
+                require(editor && editor->isVisible(), "mode switches keep every editor visible");
+                geometry.append(QRect(editor->mapTo(&palette, QPoint()), editor->size()));
+                bool enabled = true;
+                if (role == "brush-width")
+                    enabled = mode == Tool::BrushFilter || mode == Tool::BrushEraser ||
+                              mode == Tool::BrushHighlight;
+                if (role == "filter-regions")
+                    enabled = mode == Tool::AutoFilter;
+                if (role == "highlight-border")
+                    enabled = mode == Tool::RectangleHighlight;
+                require(editor->isEnabled() == enabled,
+                        "only applicable style editors accept input");
+                if (!enabled) {
+                    const QPoint center = editor->rect().center();
+                    QWheelEvent wheel(center, editor->mapToGlobal(center), {}, {0, 120},
+                                      Qt::NoButton, Qt::NoModifier, Qt::NoScrollPhase, false);
+                    static_cast<void>(palette.handleToolbarWheel(&wheel));
+                    for (auto* button : editor->findChildren<adqt::widgets::AdButton*>())
+                        button->click();
+                }
+            }
+            if (auto* regions = palette.findChild<adqt::widgets::AdSelect*>(
+                    QStringLiteral("screenshotFillRegionsSelect"))) {
+                palette.setAutoFilterAvailable(false);
+                require(!regions->isEnabled(), "unavailable detection disables region actions");
+                palette.setAutoFilterAvailable(true);
+                require(regions->isEnabled() == (mode == Tool::AutoFilter),
+                        "detection availability cannot enable region actions in manual modes");
+                if (mode != Tool::AutoFilter)
+                    regions->setCurrentValue(QStringLiteral("text"));
+            }
+            require(edits == 0 && categories == 0,
+                    "disabled editors cannot apply style changes or actions");
+            if (initial.isEmpty())
+                initial = geometry;
+            require(geometry == initial,
+                    "changing modes keeps the panel and every editor in place");
+        }
     };
-
-    palette.setActiveTool(ScreenshotToolPalette::Tool::RectangleHighlight);
-    QCoreApplication::processEvents();
-    const QSize rectangleSize = expectedPanelSize("screenshotHighlightStyleControls");
-    require(palette.stylePanel()->size() == rectangleSize,
-            "rectangle highlight should size the style toolbar to its controls");
-
-    palette.setActiveTool(ScreenshotToolPalette::Tool::BrushHighlight);
-    QCoreApplication::processEvents();
-    const QSize penSize = expectedPanelSize("screenshotPenHighlightStyleControls");
-    require(palette.stylePanel()->size() == penSize,
-            "pen highlight should recalculate the style toolbar width");
-
-    palette.setActiveTool(ScreenshotToolPalette::Tool::RectangleHighlight);
-    QCoreApplication::processEvents();
-    require(palette.stylePanel()->size() == rectangleSize,
-            "switching back to rectangle highlight should restore its style toolbar width");
+    palette.setAutoFilterAvailable(true);
+    for (qreal scale : {0.8, 1.0, 1.1, 1.25, 1.5, 2.0}) {
+        // Compare a live scale change with rows activated at the new scale.
+        palette.setActiveTool(Tool::BrushFilter);
+        palette.setPhysicalScale(scale);
+        checkFamily(
+            {Tool::BrushFilter, Tool::RectangleFilter, Tool::AutoFilter, Tool::BrushFilter},
+            {"filter-mode", "filter-type", "brush-width", "filter-intensity", "filter-regions"});
+        checkFamily({Tool::RectangleHighlight, Tool::BrushHighlight, Tool::RectangleHighlight},
+                    {"highlight-mode", "highlight-color", "highlight-border", "brush-width"});
+        checkFamily({Tool::Eraser, Tool::RectangleEraser, Tool::BrushEraser, Tool::Eraser},
+                    {"eraser-mode", "brush-width"});
+    }
 }
 
 void eraserStyleToolbarHeightMatchesOtherTools() {
@@ -10463,8 +10530,9 @@ void eraserToolsExposeRememberedModesAndIndependentWidth() {
     };
     require(group() && group()->buttons().size() == 3 && palette.styleToolbarVisible(),
             "eraser exposes exactly three secondary modes");
-    require(!palette.findChild<QWidget*>(QStringLiteral("screenshotBrushEraserStrokeWidthSummary")),
-            "element eraser has no stroke width editor");
+    QPointer<adqt::widgets::AdButton> summary = palette.findChild<adqt::widgets::AdButton*>(
+        QStringLiteral("screenshotBrushEraserStrokeWidthSummary"));
+    require(summary && !summary->isEnabled(), "element eraser keeps the brush width disabled");
     group()->button(static_cast<int>(Tool::RectangleEraser))->click();
     require(palette.activeTool() == Tool::RectangleEraser && rectangleRequests == 1 &&
                 settings.lastEraserTool() == QStringLiteral("rectangle-eraser"),
@@ -10472,9 +10540,7 @@ void eraserToolsExposeRememberedModesAndIndependentWidth() {
     group()->button(static_cast<int>(Tool::BrushEraser))->click();
     require(palette.activeTool() == Tool::BrushEraser && brushRequests == 1,
             "brush mode activates exactly once");
-    auto* summary = palette.findChild<adqt::widgets::AdButton*>(
-        QStringLiteral("screenshotBrushEraserStrokeWidthSummary"));
-    require(summary != nullptr &&
+    require(summary && summary->isEnabled() &&
                 canvas.canvasStyleToolbarState().brushEraserStyle.strokeWidth == 30,
             "brush eraser exposes its independent default width");
     auto* preset = palette.findChild<adqt::widgets::AdButton*>(
@@ -13674,21 +13740,26 @@ void magnifierControlsPatchIndependentProperties() {
                     palette.creationStyleDefaults().magnifier.sharpMagnification == enabled,
                 "sharp magnification changes only lens sampling and remembers the choice");
     }
-    for (auto shape : {SnowCanvasRectangleShape::Ellipse, SnowCanvasRectangleShape::Diamond,
-                       SnowCanvasRectangleShape::Rectangle}) {
-        shapes()->button(static_cast<int>(shape))->click();
-        require(emitted.shape == shape && properties == SnowCanvasMagnifierStylePropertyShape,
-                "magnifier shape choices must patch only shape");
-        require(radius()->isHidden() == (shape == SnowCanvasRectangleShape::Ellipse),
-                "magnifier radius editing applies to rectangle and diamond lenses");
-        verifyLayout();
-    }
     const auto wheel = [&](QWidget* control, int delta) {
         const QPoint point = control->rect().center();
         QWheelEvent event(QPointF(point), control->mapToGlobal(point), QPoint(), QPoint(0, delta),
                           Qt::NoButton, Qt::NoModifier, Qt::NoScrollPhase, false);
         return palette.handleToolbarWheel(&event) && event.isAccepted();
     };
+    for (auto shape : {SnowCanvasRectangleShape::Ellipse, SnowCanvasRectangleShape::Diamond,
+                       SnowCanvasRectangleShape::Rectangle}) {
+        shapes()->button(static_cast<int>(shape))->click();
+        require(emitted.shape == shape && properties == SnowCanvasMagnifierStylePropertyShape,
+                "magnifier shape choices must patch only shape");
+        const bool ellipse = shape == SnowCanvasRectangleShape::Ellipse;
+        require(radius()->isVisible() && radius()->isEnabled() == !ellipse,
+                "magnifier radius must stay visible and be disabled only for ellipses");
+        if (ellipse) {
+            require(!wheel(radius(), 120) && emitted.cornerRadii == initial.cornerRadii,
+                    "disabled magnifier radius must ignore wheel input");
+        }
+        verifyLayout();
+    }
     for (auto connection :
          {SnowCanvasMagnifierConnectionType::None, SnowCanvasMagnifierConnectionType::LeaderLine,
           SnowCanvasMagnifierConnectionType::Gradient}) {
@@ -13829,6 +13900,7 @@ void magnifierControlsPatchIndependentProperties() {
     selected.source = SnowCanvasStyleToolbarSource::SelectedMagnifier;
     selected.selectedElementCount = 2;
     selected.magnifierStyle = remembered;
+    selected.magnifierStyle.shape = SnowCanvasRectangleShape::Ellipse;
     selected.magnifierStyle.factor = 3;
     selected.magnifierStyleMixed =
         SnowCanvasMagnifierStylePropertyShape | SnowCanvasMagnifierStylePropertyFactor |
@@ -13853,8 +13925,9 @@ void magnifierControlsPatchIndependentProperties() {
                 shapes()->checkedId() == -1 &&
                 palette.creationStyleDefaults().magnifier == remembered,
             "a selected factor edit remembers its factor and preserves the other mixed properties");
-    require(radius()->valueText() == QStringLiteral("-"),
-            "mixed magnifier corner values must be shown in the control");
+    require(radius()->isVisible() && radius()->isEnabled() &&
+                radius()->valueText() == QStringLiteral("-"),
+            "mixed magnifier shapes must keep the radius editable and show mixed values");
     radius()->click();
     require(!creationDefaults && radius()->valueText() == QStringLiteral("6") &&
                 emitted.cornerRadii == SnowCanvasCornerRadii{6, 6, 6, 6} &&
@@ -14476,9 +14549,9 @@ void bracketSettingsAndIcons() {
     auto* size = dynamic_cast<NumericValuePreviewButton*>(
         palette.findChild<QWidget*>(QStringLiteral("screenshotSymbolSize")));
     require(separator && size && rowWidgets.last() == size->parentWidget() &&
-                rowWidgets.value(rowWidgets.size() - 2) == separator && separator->isHidden() &&
-                !size->isVisible(),
-            "the trailing size group includes its separator and hides for Bracket");
+                rowWidgets.value(rowWidgets.size() - 2) == separator && separator->isVisible() &&
+                size->isVisible() && !size->isEnabled(),
+            "Bracket keeps the trailing size group visible and disabled");
     require(selector && types && rowWidgets.value(0) == selector &&
                 qobject_cast<QFrame*>(rowWidgets.value(1)) && types->buttons().size() == 3 &&
                 types->checkedId() == 0,
@@ -14508,6 +14581,38 @@ void bracketSettingsAndIcons() {
             "choosing a symbol sends only its type");
     require(separator->isVisible() && size->isVisible() && size->value() == 24,
             "Check Mark starts at 24 px");
+    auto* strokeGroup = rowWidgets.at(rowWidgets.size() - 3);
+    auto* sizeGroup = size->parentWidget();
+    const auto checkSeparator = [&](bool sizeEnabled, int gap) {
+        require(separator->isVisible() && size->isVisible() && size->isEnabled() == sizeEnabled,
+                "only the enabled state of the symbol size editor should change");
+        require(separator->x() - strokeGroup->geometry().right() - 1 == gap &&
+                    sizeGroup->x() - separator->geometry().right() - 1 == gap,
+                "switching symbols must preserve both standard separator gaps");
+        require(size->width() == size->height() &&
+                    sizeGroup->geometry().right() + 1 == row->width(),
+                "switching symbols must preserve the square size button and fit the row");
+    };
+    for (const qreal scale : {1.0, 1.25, 1.5, 2.0, 1.0}) {
+        palette.setPhysicalScale(scale);
+        QCoreApplication::processEvents();
+        const int gap = qRound(12 * scale);
+        const auto panelGeometry = palette.stylePanel()->geometry();
+        for (auto type : {SnowCanvasSymbolType::Cross, SnowCanvasSymbolType::Bracket,
+                          SnowCanvasSymbolType::CheckMark, SnowCanvasSymbolType::Bracket,
+                          SnowCanvasSymbolType::Cross, SnowCanvasSymbolType::CheckMark}) {
+            types->button(static_cast<int>(type))->click();
+            const bool sizeEnabled = type != SnowCanvasSymbolType::Bracket;
+            checkSeparator(sizeEnabled, gap);
+            QCoreApplication::processEvents();
+            checkSeparator(sizeEnabled, gap);
+            require(palette.stylePanel()->geometry() == panelGeometry,
+                    "switching symbols must keep the toolbar stationary");
+        }
+        if (const auto path = qEnvironmentVariable("SNOW_SYMBOL_SIZE_PREVIEW");
+            !path.isEmpty() && scale == 1.5)
+            require(palette.stylePanel()->grab().save(path), "save symbol width toolbar preview");
+    }
     auto* sizePopup = popoverForTrigger(size);
     require(sizePopup, "symbol size offers the numeric slider");
     sizePopup->show();
@@ -14528,8 +14633,12 @@ void bracketSettingsAndIcons() {
                 emitted.strokeWidth == 2,
             "wheel over the size summary changes only the symbol frame");
     types->button(0)->click();
-    require(separator->isHidden() && !size->isVisible(),
-            "switching to Bracket hides the separator and controls together");
+    require(separator->isVisible() && size->isVisible() && !size->isEnabled(),
+            "switching to Bracket disables the size editor in place");
+    mask = 0;
+    size->click();
+    require(palette.handleToolbarWheel(&wheel) && mask == 0,
+            "disabled symbol size ignores clicks and prevents wheel edits to either width");
     types->button(2)->click();
     require(separator->isVisible() && size->isVisible() && size->value() == 43,
             "Cross shares the remembered width");
@@ -15554,6 +15663,135 @@ void distanceActualValueUpdatesTheCanvasAndUndo() {
             "one undo restores the style while preserving the committed value");
 }
 
+void outlineTriggersPreviewToolColors() {
+    using Tool = ScreenshotToolPalette::Tool;
+    ScreenshotToolPalette::Options options;
+    options.showTextTool = true;
+    auto& styles = options.styleDefaults;
+    styles.text.color = QColor(12, 71, 143);
+    styles.text.stroke = QColor(215, 80, 13);
+    styles.text.fill = QColor(143, 25, 183);
+    styles.arrow.stroke = QColor(15, 159, 55);
+    styles.arrow.arrowOutlineColor = QColor(211, 46, 120);
+    styles.rectangleHighlight.fill = QColor(193, 152, 22);
+    styles.rectangleHighlight.stroke = QColor(37, 52, 207);
+    ScreenshotToolPalette palette(options);
+
+    struct PreviewCase {
+        Tool tool;
+        const char* colorName;
+        const char* outlineName;
+        QColor fill;
+        QColor outline;
+    };
+    const PreviewCase cases[]{
+        {Tool::Text, "Text color", "Text outline width", styles.text.color, styles.text.stroke},
+        {Tool::Arrow, "Arrow color", "Arrow outline width", styles.arrow.stroke,
+         styles.arrow.arrowOutlineColor},
+        {Tool::RectangleHighlight, "Highlight color", "Highlight outline width",
+         styles.rectangleHighlight.fill, styles.rectangleHighlight.stroke},
+    };
+    for (const auto& test : cases) {
+        palette.setActiveTool(test.tool);
+        auto* color = colorPickerWithAccessibleName(palette, test.colorName);
+        auto* outline = colorPickerWithAccessibleName(palette, test.outlineName);
+        require(color && outline && outline->triggerContent(),
+                "outline preview needs both pickers");
+        const auto check = [&](const QColor& fill, const QColor& edge) {
+            const QImage image = renderButton(*outline->triggerContent());
+            const auto pixel = [&](qreal x, qreal y) {
+                return image.pixelColor(qFloor(image.width() / 2.0 + x * palette.physicalScale()),
+                                        qFloor(image.height() / 2.0 + y * palette.physicalScale()));
+            };
+            require(pixel(-5, -5) == fill && pixel(5, -5) == fill && pixel(0, 5) == fill,
+                    "the T crossbar and stem use the tool color");
+            require(pixel(0, -8) == edge && pixel(0, 7) == edge && pixel(2.5, 5) == edge &&
+                        pixel(-2.5, 5) == edge,
+                    "the T crossbar and stem have the configured outline");
+            const QColor background = pixel(6, 5);
+            require(pixel(0, -9) == background && pixel(0, 8) == background &&
+                        pixel(5, -1) == background && pixel(-3.5, 5) == background,
+                    "the compact T leaves space above and below the glyph and beside its stem");
+        };
+        for (qreal scale : {1.0, 1.5, 2.0}) {
+            palette.setPhysicalScale(scale);
+            check(test.fill, test.outline);
+        }
+        const QColor newFill(37, 134, 150);
+        const QColor newOutline(185, 37, 28);
+        color->commitValue(adqt::widgets::AdColorValue::solid(newFill));
+        check(newFill, test.outline);
+        outline->commitValue(adqt::widgets::AdColorValue::solid(newOutline));
+        check(newFill, newOutline);
+        palette.setActiveTool(Tool::Shape);
+        palette.setActiveTool(test.tool);
+        outline = colorPickerWithAccessibleName(palette, test.outlineName);
+        require(outline && outline->triggerContent(), "switching back restores the outline picker");
+        check(newFill, newOutline);
+    }
+}
+
+void textOutlinePreviewTracksSelection() {
+    ScreenshotToolPalette palette(ScreenshotToolPalette::Options{});
+    palette.setActiveTool(ScreenshotToolPalette::Tool::Text);
+    // Sample the outer edge clear of the antialiased fill, even with a transparent outline.
+    constexpr int scale = 2;
+    palette.setPhysicalScale(scale);
+    SnowCanvasStyleToolbarState selected;
+    selected.source = SnowCanvasStyleToolbarSource::SelectedText;
+    selected.textStyle.color = QColor(12, 71, 143);
+    selected.textStyle.stroke = QColor(215, 80, 13);
+    palette.setStyleToolbarState(selected);
+    auto* picker = colorPickerWithAccessibleName(palette, "Text outline width");
+    require(picker && picker->triggerContent(), "selected text has an outline preview");
+    QWidget& trigger = *picker->triggerContent();
+    const QImage initial = renderButton(trigger);
+    for (int width : {0, 2, 72}) {
+        selected.textStyle.strokeWidth = width;
+        palette.setStyleToolbarState(selected);
+        require(renderButton(trigger) == initial &&
+                    trigger.accessibleDescription() == QStringLiteral("%1px").arg(width),
+                "width changes only the accessible value of the T preview");
+    }
+    selected.textStyle.fill = QColor(53, 87, 109);
+    palette.setStyleToolbarState(selected);
+    require(renderButton(trigger) == initial, "text background does not color the T");
+    selected.textStyle.color = QColor(66, 127, 103);
+    palette.setStyleToolbarState(selected);
+    const QPoint center = initial.rect().center();
+    const QPoint edge(center.x(), (initial.height() - 16 * scale) / 2);
+    require(renderButton(trigger).pixelColor(center) == selected.textStyle.color,
+            "a selection color change alone refreshes the T fill");
+    selected.textStyleMixed = SnowCanvasTextStyleMixedColor;
+    palette.setStyleToolbarState(selected);
+    const QImage neutral = renderButton(trigger);
+    require(neutral.pixelColor(center) != selected.textStyle.color &&
+                neutral.pixelColor(edge) == selected.textStyle.stroke &&
+                trigger.accessibleDescription() == QStringLiteral("72px"),
+            "mixed text colors keep the uniform outline and use a neutral fill");
+    selected.textStyleMixed = SnowCanvasTextStyleMixedStroke;
+    palette.setStyleToolbarState(selected);
+    require(trigger.accessibleDescription() == QStringLiteral("Mixed") &&
+                renderButton(trigger).pixelColor(edge) != selected.textStyle.stroke,
+            "mixed outlines retain the mixed-value indicator");
+    selected.textStyleMixed = 0;
+    selected.textStyle.stroke = Qt::transparent;
+    palette.setStyleToolbarState(selected);
+    const QImage noOutline = renderButton(trigger);
+    const QColor background = noOutline.pixelColor(center + QPoint(7, 5) * scale);
+    require(noOutline.pixelColor(center) == selected.textStyle.color &&
+                noOutline.pixelColor(edge) == background,
+            "a fully transparent outline leaves only the T fill");
+    selected.textStyle.color.setAlpha(0);
+    selected.textStyle.stroke = QColor(215, 80, 13, 128);
+    palette.setStyleToolbarState(selected);
+    const QImage translucent = renderButton(trigger);
+    require(translucent.pixelColor(center) == background &&
+                translucent.pixelColor(edge) != background &&
+                translucent.pixelColor(edge) != initial.pixelColor(edge),
+            "the T fill and outline respect their independent alpha channels");
+}
+
 void arrowOutlineEditorMatchesTextStroke() {
     auto& language = snow_shot::presentation::LanguageManager::instance();
     require(language.setLanguage(QStringLiteral("en_US")), "outline fixture uses English");
@@ -16440,7 +16678,7 @@ void textStyleControlsExposeAndEmitAllRequestedProperties() {
             "text color pickers should expose the requested alpha behavior");
     require(strokePicker->triggerContent() != nullptr &&
                 strokePicker->triggerContent()->accessibleDescription() == QStringLiteral("0px"),
-            "zero text stroke width should display as 0px");
+            "zero text outline width should remain accessible as 0px");
     require(strokePicker->triggerContent()->cursor().shape() == Qt::SplitVCursor,
             "text stroke-width trigger should use the vertical split cursor");
     strokePicker->setPopupVisible(true);
@@ -16825,16 +17063,42 @@ void sequenceNumberNumericTypeEditorPreservesValuesAndRetranslates() {
     group->button(4)->click();
     require(changes == 5, "choosing the representative mixed format still commits");
     state.serialNumberStyleMixed = 0;
-    state.serialNumberStyle.type = SnowCanvasSerialNumberType::Circle;
-    palette.setStyleToolbarState(state);
-    require(!group->button(0)->isEnabled() && group->checkedId() == 4,
-            "unnumbered circles disable format editing and retain the format");
-    state.serialNumberStyle.type = SnowCanvasSerialNumberType::OutlinedSquare;
-    palette.setStyleToolbarState(state);
-    require(group->button(0)->isEnabled(), "numbered badges restore format editing");
-    palette.setPhysicalScale(1.5);
+    using Type = SnowCanvasSerialNumberType;
+    constexpr int romanId = static_cast<int>(Numeric::Roman);
+    for (const auto type :
+         {Type::OutlinedCircle, Type::SolidCircle, Type::OutlinedSquare, Type::SolidSquare}) {
+        group->button(romanId)->click();
+        state.serialNumberStyle.type = Type::Circle;
+        palette.setStyleToolbarState(state);
+        require(group->checkedId() == romanId, "unnumbered circles retain the numeric format");
+        for (auto* button : group->buttons()) {
+            require(!button->isEnabled(), "unnumbered circles disable every numeric format");
+        }
+        state.serialNumberStyle.type = type;
+        palette.setStyleToolbarState(state);
+        require(group->checkedId() == romanId, "numbered badges keep the selected format");
+        for (int id = 0; id < 5; ++id) {
+            auto* button = group->button(id);
+            require(button->isEnabled(), "numbered badges restore every numeric format");
+            const int previousChanges = changes;
+            button->click();
+            require(changes == previousChanges + 1 &&
+                        state.serialNumberStyle.numericType == Numeric(id),
+                    "each restored numeric format can be selected");
+        }
+    }
+    auto* serialFill = colorPickerWithAccessibleName(palette, "Sequence number background color");
+    require(serialFill && !serialFill->isEnabled(), "solid squares disable background editing");
     palette.setActiveTool(ScreenshotToolPalette::Tool::Text);
+    auto* textFill = colorPickerWithAccessibleName(palette, "Text background color");
+    auto* textSolid = controlWithTooltip(palette, "Solid text background");
+    require(textFill && textFill->isEnabled() && textSolid && textSolid->isEnabled(),
+            "Text restores background editing after a solid badge");
     palette.setActiveTool(ScreenshotToolPalette::Tool::SequenceNumber);
+    serialFill = colorPickerWithAccessibleName(palette, "Sequence number background color");
+    require(serialFill && !serialFill->isEnabled(),
+            "returning to a solid badge disables fill again");
+    palette.setPhysicalScale(1.5);
     group = findGroup();
     require(group->checkedId() == 4, "format survives editor recreation and DPI changes");
     auto& language = snow_shot::presentation::LanguageManager::instance();
@@ -21828,6 +22092,36 @@ void autoFilterLegacyStrengthMigration() {
             "restore saved filter settings");
 }
 
+void filterWidthTracksCreationDefaultsInEveryMode() {
+    using Tool = ScreenshotToolPalette::Tool;
+    ScreenshotToolPalette::Options options;
+    options.showFilterTool = true;
+    options.styleDefaults.penFilter.strokeWidth = 13;
+    ScreenshotToolPalette palette(options);
+    auto defaults = options.styleDefaults;
+    defaults.penFilter.strokeWidth = 54;
+    int edits = 0;
+    palette.setStyleEditHandler([&edits](const SnowCanvasStyleEdit&) {
+        ++edits;
+        return true;
+    });
+
+    require(palette.ensureStyleFamily(Tool::RectangleFilter), "prewarm the rectangle filter row");
+    palette.setCreationStyleDefaults(defaults);
+    for (const Tool tool : {Tool::RectangleFilter, Tool::AutoFilter, Tool::BrushFilter}) {
+        palette.setActiveTool(tool);
+        auto* summary = dynamic_cast<NumericValuePreviewButton*>(
+            palette.findChild<QWidget*>(QStringLiteral("screenshotPenFilterStrokeWidthSummary")));
+        require(summary && summary->value() == 54, "activation shows the latest brush width");
+        palette.resetStyleState();
+        require(summary->value() == 13, "reset restores the displayed brush width in every mode");
+        palette.setCreationStyleDefaults(defaults);
+        require(summary->value() == 54 && summary->isEnabled() == (tool == Tool::BrushFilter),
+                "refreshing defaults updates the brush width without changing its availability");
+    }
+    require(edits == 0, "refreshing filter defaults must not submit style edits");
+}
+
 void filterEditorsRestoreValuesAfterToolSwitch() {
     using Tool = ScreenshotToolPalette::Tool;
     for (const Tool tool : {Tool::RectangleFilter, Tool::BrushFilter, Tool::AutoFilter}) {
@@ -22285,7 +22579,7 @@ void moveToolExposesCaptureCursorAndRecaptureOptions() {
                          ++hideChanges;
                          selectionToolbarHidden = hidden;
                      });
-    const bool savedDefault = snow_shot::storage::ScreenshotSettings().showCursor();
+    const auto savedDefault = snow_shot::storage::ScreenshotSettings().cursorScenarios();
     palette.setCursorAvailable(false);
     cursor->click();
     require(!cursor->isEnabled() && cursorChanges == 0 &&
@@ -22294,7 +22588,7 @@ void moveToolExposesCaptureCursorAndRecaptureOptions() {
             "unavailable cursor data must disable its action with an explanation");
     palette.setCursorAvailable(true);
     cursor->click();
-    require(snow_shot::storage::ScreenshotSettings().showCursor() == savedDefault,
+    require(snow_shot::storage::ScreenshotSettings().cursorScenarios() == savedDefault,
             "session visibility actions must preserve the saved default");
     require(cursorChanges == 1 && palette.cursorVisible(),
             "Show Cursor clicks must update session state and emit one visibility command");
@@ -23104,6 +23398,8 @@ int main(int argc, char** argv) {
         return 0;
     }
     if (application.arguments().contains(QStringLiteral("--auto-filter-only"))) {
+        modeSwitchesKeepStyleEditorsInPlace();
+        filterWidthTracksCreationDefaultsInEveryMode();
         configurationDrivenStyleEditorsShareStructuralContracts();
         filterEditorsRestoreValuesAfterToolSwitch();
         autoFilterLegacyStrengthMigration();
@@ -23269,6 +23565,8 @@ int main(int argc, char** argv) {
         return 0;
     }
     if (application.arguments().contains(QStringLiteral("--color-control-styles-only"))) {
+        outlineTriggersPreviewToolColors();
+        textOutlinePreviewTracksSelection();
         colorPresetEditorsPreserveCommandsAcrossRebinding();
         drawingColorsPreserveAlphaAcrossEditsAndToolSwitches();
         translucentColorSwatchesShowCheckerboardUnderlay();
@@ -23485,6 +23783,8 @@ int main(int argc, char** argv) {
     recordingPostProcessingOptionsBindState();
     recordingControlsRemainLaidOutAcrossStateChanges();
     translucentColorSwatchesShowCheckerboardUnderlay();
+    outlineTriggersPreviewToolColors();
+    textOutlinePreviewTracksSelection();
     recordingExportFormatFitsTranslatedTextAtEachScale();
     recordingExportSettingsAndDrawingAvailabilityFollowSessionState();
     dynamicToolbarLabelsUseEveryTranslationCatalog();
@@ -23555,10 +23855,11 @@ int main(int argc, char** argv) {
     highlightVariantsUseConfiguredPopoverGroup();
     drawingToolbarGroupsUseToolbarPopoverMetrics();
     spotlightControlsMatchMaskConfigurationBehavior();
-    highlightStyleToolbarWidthTracksActiveMode();
+    modeSwitchesKeepStyleEditorsInPlace();
     eraserStyleToolbarHeightMatchesOtherTools();
     eraserToolsExposeRememberedModesAndIndependentWidth();
     recordingEraserActivationReturnsToExportSettings();
+    filterWidthTracksCreationDefaultsInEveryMode();
     filterEditorsRestoreValuesAfterToolSwitch();
     filterTypeSelectKeepsSmartEraseAcrossFilterModeSwitches();
     filterToolExposesTypeAndIntensityControls();

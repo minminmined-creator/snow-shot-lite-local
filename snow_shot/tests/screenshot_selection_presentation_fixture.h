@@ -21,8 +21,8 @@
 #include "snow_shot/presentation/screenshottoolbarwindow.h"
 #include "snow_shot/presentation/windowshortcutmanager.h"
 #include "snow_shot/storage/applicationstorage.h"
-#include "snow_draw_engine_qt/snow_canvas_runtime.h"
-#include "snow_draw_engine_qt/snow_canvas_widget.h"
+#include "snow_draw_qt/snow_canvas_runtime.h"
+#include "snow_draw_qt/snow_canvas_widget.h"
 
 #include <QApplication>
 #include <QPaintEvent>
@@ -127,6 +127,8 @@ class NoopToolbarCommands final : public ScreenshotToolbarCommandSink,
         adjustBackgroundOpacity(delta);
     }
     std::function<void(int)> adjustBackgroundOpacity = [](int){};
+#elif defined(SNOW_SHOT_SELECTION_BASELINE_HAS_EFFECT_WHEEL)
+    void adjustSelectionEffectsFromWheel(int, int) override {}
 #endif
     void setSelectionCornerRadiusFromToolbar(int) override {}
     void setSelectionEffectWidthFromToolbar(int) override {}
@@ -304,7 +306,7 @@ class Fixture final {
 #endif
             coordinator.hideColorPicker();
         };
-#if defined(SNOW_SHOT_SELECTION_PRESENTATION_BASELINE)
+#if defined(SNOW_SHOT_SELECTION_BASELINE_HAS_ANIMATION_FLAG)
         preferences.selectionTransitionAnimationEnabled = animation;
 #else
         preferences.selectionTransitionAnimation =

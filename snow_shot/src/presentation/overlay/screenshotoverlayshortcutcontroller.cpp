@@ -266,7 +266,7 @@ struct ScreenshotOverlayShortcutController::Impl {
                 ShortcutManager::StandardPriority::WindowCommand,
                 [this] {
                     return actions.localShortcutInputAllowed() &&
-                           (interaction.selecting() || interaction.moveToolActive());
+                           (interaction.selecting() || interaction.movingSelection());
                 },
                 [this, reverse] { return inputHandler.cycleRegionType(reverse); });
             screenshotBindings.insert(actionId, shortcutManager.addBinding(&q, std::move(binding)));
@@ -343,7 +343,8 @@ struct ScreenshotOverlayShortcutController::Impl {
                     return inputHandler.canActivateSelectionAspectRatioSnapShortcut();
                 }
                 if (actionId == QStringLiteral("toggle_guides")) {
-                    return !interaction.inactive() && actions.localShortcutInputAllowed();
+                    return !interaction.inactive() && !inputHandler.selectionPointerActive() &&
+                           actions.localShortcutInputAllowed();
                 }
                 if (inputHandler.externalDragActive() &&
                     actionId != QStringLiteral("move_entire_selection") &&

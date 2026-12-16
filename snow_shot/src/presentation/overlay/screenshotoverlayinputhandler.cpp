@@ -13,8 +13,8 @@
 #include "snow_shot/presentation/screenshotoverlaywindow.h"
 #include "snow_shot/storage/settingsadapters.h"
 
-#include "snow_draw_engine_qt/snow_canvas_path_geometry.h"
-#include "snow_draw_engine_qt/snow_canvas_widget.h"
+#include "snow_draw_qt/snow_canvas_path_geometry.h"
+#include "snow_draw_qt/snow_canvas_widget.h"
 #include "snow_shot/presentation/screenshotregionpreferences.h"
 #include <QApplication>
 #include <QLineF>
@@ -49,9 +49,13 @@ ScreenshotOverlayInputHandler::~ScreenshotOverlayInputHandler() {
     static_cast<void>(m_context.interaction.cancelEffectDrag());
 }
 
-bool ScreenshotOverlayInputHandler::selectionTransactionActive() const {
+bool ScreenshotOverlayInputHandler::selectionPointerActive() const {
     return m_externalDragActive || m_context.interaction.dragging() ||
-           m_context.intelligentSelection.pressActive() || regionOperationActive();
+           m_context.intelligentSelection.pressActive() || m_freehandPressed;
+}
+
+bool ScreenshotOverlayInputHandler::selectionTransactionActive() const {
+    return selectionPointerActive() || regionOperationActive();
 }
 
 bool ScreenshotOverlayInputHandler::effectDragActive() const {
@@ -219,8 +223,7 @@ bool ScreenshotOverlayInputHandler::handleEffectDoubleClick(ScreenshotOverlayWin
 
 ScreenshotSelectionDragMode ScreenshotOverlayInputHandler::selectionResizeDragModeAtCanvasPosition(
     const QPointF& canvasPosition) const {
-    if (!(m_context.interaction.editing() || m_context.interaction.scrollingCapture() ||
-          m_context.interaction.movingSelection())) {
+    if (!m_context.interaction.canResizeSelectionFromBorder()) {
         return ScreenshotSelectionDragMode::None;
     }
     return dragModeForVirtualPosition(canvasPosition, true);
@@ -235,10 +238,7 @@ bool ScreenshotOverlayInputHandler::beginSelectionResizeAtCanvasPosition(
     }
 
     const ScreenshotActiveTool activeTool = m_context.interaction.activeTool();
-    if (m_context.interaction.scrollingCapture()) {
-        m_scrollingCaptureSelectionResize = true;
-        m_context.actions.pauseScrollingCapture();
-    } else if (m_context.interaction.editing() && activeTool != ScreenshotActiveTool::Move) {
+    if (m_context.interaction.editing() && activeTool != ScreenshotActiveTool::Move) {
         m_toolBeforeSelectionResize = activeTool;
     } else if (!m_context.interaction.movingSelection()) {
         return false;
@@ -252,7 +252,6 @@ bool ScreenshotOverlayInputHandler::beginSelectionResizeAtCanvasPosition(
         if (!m_context.actions.activateTool(ScreenshotActiveTool::Move,
                                             ScreenshotToolActivationReason::SelectionResize)) {
             m_toolBeforeSelectionResize.reset();
-            restoreScrollingCaptureAfterFailedResize();
             return false;
         }
     } else {
@@ -261,7 +260,6 @@ bool ScreenshotOverlayInputHandler::beginSelectionResizeAtCanvasPosition(
     beginSelectionDrag(overlay, canvasPosition, dragMode);
     if (!m_context.interaction.dragging()) {
         restoreToolAfterSelectionResize();
-        restoreScrollingCaptureAfterFailedResize();
     }
     return m_context.interaction.dragging();
 }
@@ -297,9 +295,7 @@ bool ScreenshotOverlayInputHandler::acceptInput(bool genuine) {
 
 void ScreenshotOverlayInputHandler::handleMousePress(ScreenshotOverlayWindow* overlay,
                                                      const QPointF& localPosition) {
-    if (!acceptInput())
-        return;
-    if (m_externalDragActive)
+    if (m_context.interaction.scrollingCapture() || m_externalDragActive || !acceptInput())
         return;
     if (m_canvasColorSamplingArmed) {
         m_canvasColorSamplingArmed = false;
@@ -364,33 +360,9 @@ void ScreenshotOverlayInputHandler::handleMousePress(ScreenshotOverlayWindow* ov
         updateRegionDraft(virtualPosition, false);
         return;
     }
-    const ScreenshotActiveTool activeTool = m_context.interaction.activeTool();
-    const ScreenshotSelectionDragMode borderDragMode =
-        dragModeForVirtualPosition(virtualPosition, true);
-    if ((m_context.interaction.scrollingCapture() ||
-         (m_context.interaction.editing() && activeTool != ScreenshotActiveTool::Move)) &&
-        borderDragMode != ScreenshotSelectionDragMode::None) {
-        if (m_context.interaction.scrollingCapture()) {
-            m_scrollingCaptureSelectionResize = true;
-            m_context.actions.pauseScrollingCapture();
-        } else {
-            m_toolBeforeSelectionResize = activeTool;
-        }
-        if (m_toolBeforeSelectionResize.has_value()) {
-            if (!m_context.actions.activateTool(ScreenshotActiveTool::Move,
-                                                ScreenshotToolActivationReason::SelectionResize)) {
-                m_toolBeforeSelectionResize.reset();
-                restoreScrollingCaptureAfterFailedResize();
-                return;
-            }
-        } else {
-            m_context.interaction.setMoveTool(m_context.selection.hasPixelSelection(), false);
-        }
-        beginSelectionDrag(overlay, virtualPosition, borderDragMode);
-        if (!m_context.interaction.dragging()) {
-            restoreToolAfterSelectionResize();
-            restoreScrollingCaptureAfterFailedResize();
-        }
+    if (m_context.interaction.editing() &&
+        m_context.interaction.activeTool() != ScreenshotActiveTool::Move) {
+        static_cast<void>(beginSelectionResizeAtCanvasPosition(virtualPosition));
         return;
     }
     if (m_context.interaction.movingSelection()) {
@@ -521,6 +493,8 @@ void ScreenshotOverlayInputHandler::handleIntelligentSelectionPress(
 bool ScreenshotOverlayInputHandler::shouldHandleMouseEvent(const ScreenshotOverlayWindow* overlay,
                                                            const QPointF& localPosition,
                                                            bool leftButtonActive) const {
+    if (m_context.interaction.scrollingCapture())
+        return false;
     if (effectDragActive() || m_consumeEffectRelease ||
         effectHandleAt(overlay, localPosition) != ScreenshotSelectionEffectHandle::None)
         return true;
@@ -530,8 +504,7 @@ bool ScreenshotOverlayInputHandler::shouldHandleMouseEvent(const ScreenshotOverl
         return true;
     }
     const ScreenshotActiveTool activeTool = m_context.interaction.activeTool();
-    if ((m_context.interaction.scrollingCapture() ||
-         (m_context.interaction.editing() && activeTool != ScreenshotActiveTool::Move)) &&
+    if (m_context.interaction.editing() && activeTool != ScreenshotActiveTool::Move &&
         dragModeForPosition(overlay, localPosition, true) != ScreenshotSelectionDragMode::None) {
         return true;
     }
@@ -554,9 +527,7 @@ bool ScreenshotOverlayInputHandler::shouldHandleMouseEvent(const ScreenshotOverl
 
 void ScreenshotOverlayInputHandler::handleMouseMove(ScreenshotOverlayWindow* overlay,
                                                     const QPointF& localPosition) {
-    if (!acceptInput())
-        return;
-    if (m_externalDragActive)
+    if (m_context.interaction.scrollingCapture() || m_externalDragActive || !acceptInput())
         return;
     if (effectDragActive()) {
         updateEffectDrag(virtualPositionForOverlay(overlay, localPosition));
@@ -634,11 +605,9 @@ void ScreenshotOverlayInputHandler::handleHoverMove(ScreenshotOverlayWindow* ove
         m_context.actions.updateOverlayState();
     if (m_context.interaction.movingSelection() ||
         (m_context.interaction.manualSelecting() && m_context.selection.hasPixelSelection()) ||
-        m_context.interaction.scrollingCapture() ||
         (m_context.interaction.editing() && activeTool != ScreenshotActiveTool::Move)) {
         const QPointF virtualPosition = virtualPositionForOverlay(overlay, localPosition);
-        const bool borderOnly =
-            m_context.interaction.editing() || m_context.interaction.scrollingCapture();
+        const bool borderOnly = m_context.interaction.editing();
         ScreenshotSelectionDragMode dragMode =
             dragModeForVirtualPosition(virtualPosition, borderOnly);
         if (m_context.interaction.manualSelecting() &&
@@ -715,9 +684,7 @@ void ScreenshotOverlayInputHandler::updateSelectionDragState(const QPointF& virt
 
 void ScreenshotOverlayInputHandler::handleMouseRelease(ScreenshotOverlayWindow* overlay,
                                                        const QPointF& localPosition) {
-    if (!acceptInput())
-        return;
-    if (m_externalDragActive)
+    if (m_context.interaction.scrollingCapture() || m_externalDragActive || !acceptInput())
         return;
     if (effectDragActive()) {
         finishEffectDrag(overlay, localPosition);
@@ -784,7 +751,6 @@ void ScreenshotOverlayInputHandler::finishSelectionDrag(ScreenshotOverlayWindow*
     m_context.selection.setDraggedSelectionRect(dragged, m_context.interaction.dragMode());
     m_context.interaction.finishDrag();
     finishTransientDrag();
-    const bool resumingScrollingCapture = m_scrollingCaptureSelectionResize;
     const quint64 sessionId = m_context.captureState.sessionId;
     confirmSelection();
     if (!canPresentSelection(sessionId))
@@ -792,7 +758,7 @@ void ScreenshotOverlayInputHandler::finishSelectionDrag(ScreenshotOverlayWindow*
     if (m_context.interaction.manualSelecting()) {
         m_context.actions.updateOverlayState();
     }
-    if (!resumingScrollingCapture && !m_context.interaction.manualSelecting()) {
+    if (!m_context.interaction.scrollingCapture() && !m_context.interaction.manualSelecting()) {
         m_context.actions.showSelectionToolbar();
         m_context.actions.setOverlayCursor(
             overlay, dragModeForVirtualPosition(virtualPosition, m_context.interaction.editing()));
@@ -1309,17 +1275,11 @@ bool ScreenshotOverlayInputHandler::activateToolbarShortcutForSelection(
     // that tool from resetTransientShortcuts() or from the later mouse release.
     m_toolBeforeSelectionResize.reset();
     discardReselectionTool();
-    const bool resumeScrolling = std::exchange(m_scrollingCaptureSelectionResize, false);
     resetTransientShortcuts();
     m_consumeRegionRelease = consumeRelease;
     m_context.actions.prepareSelection(ScreenshotSelectionIntent::SupersedeWithCommand);
     bool activated = false;
-    confirmSelection([&] {
-        if (resumeScrolling) {
-            m_context.actions.resumeScrollingCapture();
-        }
-        activated = activate();
-    });
+    confirmSelection([&] { activated = activate(); });
     return activated;
 }
 
@@ -1361,7 +1321,8 @@ bool ScreenshotOverlayInputHandler::canPresentSelection(quint64 sessionId) const
 
 bool ScreenshotOverlayInputHandler::confirmSelection(
     const std::function<void()>& beforePresentation) {
-    if (m_context.interaction.dragging() || m_context.selection.constructionActive()) {
+    if (m_context.interaction.scrollingCapture() || m_context.interaction.dragging() ||
+        m_context.selection.constructionActive()) {
         return false;
     }
     if (m_context.selection.regionOperationActive()) {
@@ -1404,8 +1365,6 @@ bool ScreenshotOverlayInputHandler::confirmSelection(
             return false;
     }
     restoreToolAfterSelectionResize();
-    if (std::exchange(m_scrollingCaptureSelectionResize, false))
-        m_context.actions.resumeScrollingCapture();
     restoreToolAfterReselection();
     if (m_context.captureState.sessionId != sessionId || m_context.interaction.inactive())
         return false;
@@ -1506,7 +1465,7 @@ QPoint ScreenshotOverlayInputHandler::physicalPositionForCanvasPoint(const QPoin
 ScreenshotSelectionDragMode
 ScreenshotOverlayInputHandler::dragModeForVirtualPosition(const QPointF& virtualPosition,
                                                           bool borderOnly) const {
-    if (m_context.selection.regionOperationActive())
+    if (m_context.interaction.scrollingCapture() || m_context.selection.regionOperationActive())
         return ScreenshotSelectionDragMode::None;
     if (m_context.interaction.activeTool() != ScreenshotActiveTool::Move &&
         !snow_shot::storage::ScreenshotSettings().quickSelectionModification()) {
@@ -1652,14 +1611,6 @@ void ScreenshotOverlayInputHandler::restoreToolAfterReselection() {
         m_context.actions.activateTool(tool, ScreenshotToolActivationReason::Reselection));
 }
 
-void ScreenshotOverlayInputHandler::restoreScrollingCaptureAfterFailedResize() {
-    if (!m_scrollingCaptureSelectionResize) {
-        return;
-    }
-    m_scrollingCaptureSelectionResize = false;
-    m_context.actions.resumeScrollingCapture();
-}
-
 void ScreenshotOverlayInputHandler::resetTransientShortcuts() {
     m_regionSnapCtrl = false;
     m_selectionWheelSteps.reset();
@@ -1669,7 +1620,6 @@ void ScreenshotOverlayInputHandler::resetTransientShortcuts() {
     leaveEffectEditors();
     cancelCanvasColorSampling();
     restoreToolAfterSelectionResize();
-    restoreScrollingCaptureAfterFailedResize();
     m_moveEntireSelectionShortcut = false;
     m_keepSelectionAspectRatioShortcut = false;
     m_selectionAspectRatioSnapShortcut = AspectRatioSnapShortcutState::Released;
@@ -1684,10 +1634,9 @@ void ScreenshotOverlayInputHandler::resetTransientShortcuts() {
 }
 
 void ScreenshotOverlayInputHandler::endCaptureSession() {
-    // Tool/scrolling restoration belongs to an interrupted gesture in a live capture.
+    // Tool restoration belongs to an interrupted gesture in a live capture.
     m_toolBeforeSelectionResize.reset();
     m_toolBeforeReselection.reset();
-    m_scrollingCaptureSelectionResize = false;
     resetTransientShortcuts();
     m_regionPreviewTimer.stop();
     QVector<QPointF>().swap(m_regionPoints);
@@ -1730,7 +1679,8 @@ bool ScreenshotOverlayInputHandler::canActivateRegionOperationShortcut() const {
 }
 
 void ScreenshotOverlayInputHandler::beginRegionOperation(bool subtract) {
-    if (m_context.interaction.dragging() || !m_context.selection.hasPixelSelection())
+    if (!m_context.interaction.canEditSelectionProperties() || m_context.interaction.dragging() ||
+        !m_context.selection.hasPixelSelection())
         return;
     resetTransientShortcuts();
     m_context.actions.pauseIntelligentSelection();
@@ -1818,6 +1768,8 @@ bool ScreenshotOverlayInputHandler::customRegionInputActive() const {
 }
 
 void ScreenshotOverlayInputHandler::setRegionType(ScreenshotRegionType type) {
+    if (!m_context.interaction.canEditSelectionProperties())
+        return;
     static_cast<void>(cancelEffectDrag());
     if (type == m_context.selection.regionType())
         return;
@@ -1849,7 +1801,7 @@ void ScreenshotOverlayInputHandler::setRegionType(ScreenshotRegionType type) {
 
 bool ScreenshotOverlayInputHandler::cycleRegionType(bool reverse) {
     if (m_externalDragActive || !m_context.actions.localShortcutInputAllowed() ||
-        !(m_context.interaction.selecting() || m_context.interaction.moveToolActive()))
+        !(m_context.interaction.selecting() || m_context.interaction.movingSelection()))
         return false;
     setRegionType(
         ScreenshotRegionType((int(m_context.selection.regionType()) + (reverse ? 3 : 1)) % 4));
